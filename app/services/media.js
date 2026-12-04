@@ -1,0 +1,252 @@
+import {
+  dbAll,
+  dbDelete,
+  dbGet,
+  dbPut,
+  getBlob,
+  getBlobRecord,
+  manifestKey,
+  mediaPrefix,
+  posterKey,
+  segmentKey,
+  deleteBlobsByPrefix
+} from '../db.js';
+import { emit } from '../bus.js';
+import { createAdapter } from '../adapters/index.js';
+import { getBackend } from './backends.js';
+import {
+  checkManifestFingerprint,
+  isUnlocked,
+  requireMasterKey
+} from './security.js';
+import { log } from './logs.js';
+import { xchachaDecrypt } from '../crypto/xchacha.js';
+import { fromBase64, sha256Bytes, toBase64, utf8 } from '../crypto/util.js';
+import { validateManifest } from '../core/manifest.js';
+import { safeFileName } from '../utils.js';
+import { clearMediaCache } from './cache.js';
+
+const posterUrls = new Map();
+
+export async function listMedia(filters = {}) {
+  const all = await dbAll('media');
+  const keyword = String(filters.search || '').trim().toLowerCase();
+  return all
+    .filter((media) => (filters.kind && filters.kind !== 'all' ? media.kind === filters.kind : true))
+    .filter((media) => (filters.encrypted === 'yes' ? media.encrypted : filters.encrypted === 'no' ? !media.encrypted : true))
+    .filter((media) => {
+      if (!filters.status || filters.status === 'all') return true;
+      if (filters.status === 'pending') return ['ready', 'partial', 'failed', 'uploading'].includes(media.status);
+      if (filters.status === 'uploaded') return media.status === 'uploaded';
+      return true;
+    })
+    .filter((media) => (keyword ? String(media.fileName || '').toLowerCase().includes(keyword) : true))
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+}
+
+export async function getMedia(id) {
+  return dbGet('media', id);
+}
+
+export async function updateMedia(id, patch) {
+  const media = await dbGet('media', id);
+  if (!media) throw new Error('媒体不存在');
+  const next = { ...media, ...patch, updatedAt: new Date().toISOString() };
+  await dbPut('media', next);
+  emit('media:changed', next);
+  return next;
+}
+
+export function mediaStats(mediaList) {
+  const stats = {
+    count: mediaList.length,
+    sizeBytes: 0,
+    segments: 0,
+    encrypted: 0,
+    uploaded: 0,
+    pending: 0,
+    image: 0,
+    video: 0,
+    audio: 0
+  };
+  for (const media of mediaList) {
+    stats.sizeBytes += media.sizeBytes || 0;
+    stats.segments += media.segmentCount || 0;
+    if (media.encrypted) stats.encrypted++;
+    if (media.status === 'uploaded') stats.uploaded++;
+    else stats.pending++;
+    if (media.kind === 'image') stats.image++;
+    else if (media.kind === 'video') stats.video++;
+    else if (media.kind === 'audio') stats.audio++;
+  }
+  return stats;
+}
+
+export async function normalizeInterruptedUploads() {
+  const all = await dbAll('media');
+  const interrupted = all.filter((media) => media.status === 'uploading');
+  for (const media of interrupted) {
+    await dbPut('media', {
+      ...media,
+      status: media.uploadedSegments > 0 ? 'partial' : 'ready',
+      error: '上次上传被中断，可继续重试',
+      updatedAt: new Date().toISOString()
+    });
+  }
+  return interrupted.length;
+}
+
+export async function deleteMedia(id) {
+  const media = await dbGet('media', id);
+  if (!media) return false;
+  const adapter = createAdapter(getBackend(media.backendId));
+  await adapter.removePrefix(mediaPrefix(media.backendId, id)).catch(() => 0);
+  await deleteBlobsByPrefix(mediaPrefix('staging', id));
+  await clearMediaCache(media.backendId, id);
+  await dbDelete('media', id);
+  revokePosterUrl(id);
+  await log('info', 'media', `已删除媒体：${media.fileName}`, { mediaId: id });
+  emit('media:deleted', id);
+  emit('media:changed', null);
+  return true;
+}
+
+export function revokePosterUrl(mediaId) {
+  const url = posterUrls.get(mediaId);
+  if (url) {
+    URL.revokeObjectURL(url);
+    posterUrls.delete(mediaId);
+  }
+}
+
+export function revokeAllPosterUrls() {
+  for (const [mediaId] of posterUrls) revokePosterUrl(mediaId);
+}
+
+export async function getPosterUrl(media) {
+  if (!media?.manifest?.poster) return null;
+  const cached = posterUrls.get(media.id);
+  if (cached) return cached;
+
+  const poster = media.manifest.poster;
+  const scopes = media.status === 'uploaded' ? [media.backendId, 'staging'] : ['staging', media.backendId];
+  let blob = null;
+  for (const scope of scopes) {
+    blob = await getBlob(posterKey(scope, media.id));
+    if (blob) break;
+  }
+  if (!blob) return null;
+
+  let output = blob;
+  if (poster.encrypted) {
+    if (!isUnlocked()) return null;
+    if (!checkManifestFingerprint(media.manifest)) return null;
+    const key = requireMasterKey();
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const plain = xchachaDecrypt(
+      key,
+      fromBase64(poster.nonce),
+      bytes,
+      fromBase64(poster.tag),
+      { aad: utf8(`${media.id}:poster`) }
+    );
+    if (poster.sha256) {
+      const digest = toBase64(await sha256Bytes(plain));
+      if (digest !== poster.sha256) throw new Error('缩略图完整性校验失败');
+    }
+    output = new Blob([plain], { type: poster.mime || 'image/jpeg' });
+  }
+
+  const url = URL.createObjectURL(output);
+  posterUrls.set(media.id, url);
+  return url;
+}
+
+export async function exportLibraryDocument() {
+  const mediaList = await listMedia();
+  return {
+    app: 'zhenku',
+    kind: 'library-index',
+    schemaVersion: '1.0',
+    exportedAt: new Date().toISOString(),
+    media: mediaList.map((media) => ({
+      id: media.id,
+      fileName: media.fileName,
+      kind: media.kind,
+      status: media.status,
+      backendId: media.backendId,
+      backendType: media.backendType,
+      createdAt: media.createdAt,
+      manifest: media.manifest
+    }))
+  };
+}
+
+export async function rebuildIndexFromCloud() {
+  const blobRecords = await dbAll('blobs');
+  const manifestRecords = blobRecords.filter((record) => String(record.key).endsWith('::manifest'));
+  const existing = new Set((await dbAll('media')).map((media) => media.id));
+  let created = 0;
+  let skipped = 0;
+
+  for (const record of manifestRecords) {
+    const scope = String(record.key).split('::')[0];
+    if (scope === 'staging') continue;
+    try {
+      const text = await record.blob.text();
+      const manifest = JSON.parse(text);
+      validateManifest(manifest);
+      if (existing.has(manifest.mediaId)) {
+        skipped++;
+        continue;
+      }
+      const backend = getBackend(scope);
+      const source = manifest.source || {};
+      const media = {
+        id: manifest.mediaId,
+        fileName: source.fileName || '未命名媒体',
+        kind: source.kind || 'file',
+        mime: source.mime || 'application/octet-stream',
+        container: source.container || '',
+        sizeBytes: source.sizeBytes || 0,
+        durationSec: source.durationSec || 0,
+        width: source.width || 0,
+        height: source.height || 0,
+        mode: manifest.mode,
+        encrypted: Boolean(manifest.encrypted),
+        backendId: scope,
+        backendType: backend.type,
+        status: 'uploaded',
+        segmentCount: manifest.segments.length,
+        uploadedSegments: manifest.segments.length,
+        createdAt: manifest.createdAt || record.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        manifest,
+        error: null,
+        source: 'cloud-rebuild'
+      };
+      await dbPut('media', media);
+      existing.add(media.id);
+      created++;
+    } catch (error) {
+      await log('warn', 'media', `索引重建跳过一项：${error.message}`);
+    }
+  }
+
+  await log('info', 'media', `索引重建完成：新增 ${created}，已存在 ${skipped}`);
+  emit('media:changed', null);
+  return { created, skipped, scanned: manifestRecords.length };
+}
+
+export async function hasUploadedCopy(media) {
+  if (!media) return false;
+  const key = segmentKey(media.backendId, media.id, 0);
+  return Boolean(await getBlobRecord(key));
+}
+
+export function exportFileName(media) {
+  const name = safeFileName(media.fileName || `zhenku_${media.id}`);
+  return name;
+}
+
+export { getBlob, getBlobRecord, segmentKey, posterKey, manifestKey };

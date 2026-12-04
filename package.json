@@ -1,0 +1,15 @@
+{
+  "name": "zhenku",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "帧库：跨端图片视频无损备份管理器（Web 客户端）",
+  "scripts": {
+    "start": "node scripts/serve.mjs",
+    "dev": "node scripts/serve.mjs",
+    "test": "node --test tests/"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
