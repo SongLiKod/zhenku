@@ -7,7 +7,7 @@ import { createSegments } from '../core/segmenter.js';
 self.onmessage = async (event) => {
   const payload = event.data || {};
   if (payload.type !== 'start') return;
-  const { file, mediaId, chunkSizeBytes, encrypted, keyRaw, durationSec } = payload;
+  const { file, mediaId, chunkSizeBytes, chunkSizeMinBytes, chunkSizeMaxBytes, durationRangeSec, encrypted, keyRaw, durationSec } = payload;
 
   const postPhase = (info) => {
     self.postMessage({ type: 'progress', ...info });
@@ -17,6 +17,9 @@ self.onmessage = async (event) => {
     const iterator = createSegments(file, {
       mediaId,
       chunkSizeBytes,
+      chunkSizeMinBytes,
+      chunkSizeMaxBytes,
+      durationRangeSec: durationRangeSec || null,
       encrypted,
       key: encrypted ? new Uint8Array(keyRaw) : null,
       durationSec,

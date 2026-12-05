@@ -64,7 +64,9 @@ const PATHS = {
   cloud: '<path d="M7.5 18.5A4.5 4.5 0 0 1 6 9.7 6 6 0 0 1 17.5 10a4.25 4.25 0 0 1 1.2 8.35"/>',
   scan: '<path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16M7 12h10"/>',
   rotate: '<path d="M4.5 10A8 8 0 1 1 6 16.5M4.5 4.5V10H10"/>',
-  sliders: '<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="15.5" cy="7" r="2.5"/><circle cx="7.5" cy="17" r="2.5"/>'
+  sliders: '<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="15.5" cy="7" r="2.5"/><circle cx="7.5" cy="17" r="2.5"/>',
+  maximize: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  minimize: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>'
 };
 
 export function icon(name, size = 20, className = '') {

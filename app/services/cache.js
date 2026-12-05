@@ -26,6 +26,15 @@ export async function putCachedSegment(backendId, mediaId, index, blob) {
   await enforceLimit(limit * 1024 * 1024);
 }
 
+/** 删除某个后端的单分片缓存（校验失败时清理错误缓存）。 */
+export async function deleteCachedSegment(backendId, mediaId, index) {
+  try {
+    await dbDelete(STORE, cacheKey(backendId, mediaId, index));
+  } catch {
+    /* 缓存清理失败不影响播放回退 */
+  }
+}
+
 async function enforceLimit(limitBytes) {
   const all = await dbAll(STORE);
   let total = all.reduce((sum, record) => sum + (record.size || 0), 0);

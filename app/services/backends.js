@@ -3,9 +3,9 @@ import { emit } from '../bus.js';
 
 export const BACKEND_TYPES = {
   local: { label: '本机目录', short: '本机', description: '浏览器 IndexedDB 沙盒目录，离线可用、换设备不可访问', beta: false },
-  yike: { label: '一刻相册', short: '一刻', description: '演示适配器：模拟一刻相册上传与直链解析，需配置授权令牌', beta: true },
+  yike: { label: '一刻相册', short: '一刻', description: '演示模式或非官方 Cookie 真实模式（实验性），Cookie 模式需桌面端', beta: true },
   s3: { label: 'S3 / OSS', short: 'S3', description: '预留适配器，P2 阶段接入', beta: true },
-  webdav: { label: 'WebDAV', short: 'DAV', description: '预留适配器，P2 阶段接入', beta: true }
+  webdav: { label: 'WebDAV', short: 'DAV', description: '真实 WebDAV 存储：支持 NAS、坚果云、Nextcloud 等标准服务', beta: false }
 };
 
 export const LOCAL_BACKEND = {
@@ -20,10 +20,45 @@ export const LOCAL_BACKEND = {
 
 let cachedBackends = null;
 
+/**
+ * 坚果云 WebDAV 的根地址固定是 https://dav.jianguoyun.com/dav/。
+ * 旧配置里常见的 /zhenku 之类的路径会返回 HTTP 410，这里自动纠正（保留协议、主机和端口）。
+ */
+function normalizeWebdavConfig(backend) {
+  if (backend?.type !== 'webdav') return backend;
+  const url = String(backend.config?.url || '').trim();
+  if (!url) return backend;
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.toLowerCase() === 'dav.jianguoyun.com') {
+      const path = parsed.pathname.replace(/\/+$/, '');
+      if (path !== '/dav' && !path.startsWith('/dav/')) {
+        return {
+          ...backend,
+          config: { ...backend.config, url: `${parsed.protocol}//${parsed.host}/dav/` }
+        };
+      }
+    }
+  } catch {
+    /* 非法 URL 交给适配器报错 */
+  }
+  return backend;
+}
+
 export async function loadBackends() {
   const stored = (await kvGet('backends', null)) || [];
-  const list = Array.isArray(stored) ? stored : [];
-  if (!list.some((backend) => backend.id === 'local')) list.unshift({ ...LOCAL_BACKEND, createdAt: new Date().toISOString() });
+  let list = Array.isArray(stored) ? stored : [];
+  let changed = false;
+  list = list.map((backend) => {
+    const normalized = normalizeWebdavConfig(backend);
+    if (normalized !== backend) changed = true;
+    return normalized;
+  });
+  if (!list.some((backend) => backend.id === 'local')) {
+    list.unshift({ ...LOCAL_BACKEND, createdAt: new Date().toISOString() });
+    changed = true;
+  }
+  if (changed) await kvSet('backends', list);
   cachedBackends = list;
   return list;
 }
@@ -36,6 +71,14 @@ export function getBackend(id) {
   return getBackends().find((backend) => backend.id === id) || getBackends()[0] || LOCAL_BACKEND;
 }
 
+/** 媒体可能同时镜像到多个后端；旧记录没有 backendIds 时退回单后端。 */
+export function backendIdsOf(media) {
+  const ids = Array.isArray(media?.backendIds) ? media.backendIds : [];
+  const cleaned = ids.filter((id) => typeof id === 'string' && id);
+  if (cleaned.length) return [...new Set(cleaned)];
+  return media?.backendId ? [media.backendId] : [];
+}
+
 async function persist(list) {
   cachedBackends = list;
   await kvSet('backends', list);
@@ -45,7 +88,7 @@ async function persist(list) {
 
 export async function addBackend(input) {
   const list = await loadBackends();
-  const backend = {
+  const backend = normalizeWebdavConfig({
     id: input.id || `${input.type || 'backend'}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     type: input.type || 'yike',
     name: input.name || BACKEND_TYPES[input.type]?.label || '存储后端',
@@ -53,7 +96,7 @@ export async function addBackend(input) {
     status: input.status || 'connected',
     createdAt: new Date().toISOString(),
     lastCheckAt: new Date().toISOString()
-  };
+  });
   list.push(backend);
   await persist(list);
   return backend;
@@ -63,7 +106,11 @@ export async function updateBackend(id, patch) {
   const list = await loadBackends();
   const index = list.findIndex((backend) => backend.id === id);
   if (index < 0) throw new Error('存储后端不存在');
-  list[index] = { ...list[index], ...patch, config: { ...list[index].config, ...(patch.config || {}) } };
+  list[index] = normalizeWebdavConfig({
+    ...list[index],
+    ...patch,
+    config: { ...list[index].config, ...(patch.config || {}) }
+  });
   await persist(list);
   return list[index];
 }

@@ -40,7 +40,11 @@ export function initImportQueue() {
           changed = true;
         } else {
           item.uploadPercent = upload.percent;
-          item.phase = upload.status === 'queued' ? '等待上传…' : `上传分片 ${upload.done}/${upload.total}`;
+          item.phase = upload.status === 'queued'
+            ? '等待上传…'
+            : (upload.backendCount > 1
+              ? `镜像上传 ${upload.done}/${upload.total}`
+              : `上传分片 ${upload.done}/${upload.total}`);
           changed = true;
         }
       }
@@ -68,6 +72,7 @@ export function addFiles(files, options = {}) {
       uploadPercent: 0,
       error: null,
       mediaId: null,
+      directoryName: '',
       createdAt: new Date().toISOString()
     };
     items.push(item);
@@ -81,6 +86,22 @@ export function removeFile(id) {
   if (running) return false;
   const index = items.findIndex((item) => item.id === id);
   if (index < 0) return false;
+  items.splice(index, 1);
+  publish();
+  return true;
+}
+
+/**
+ * 从处理队列中移除一项。
+ * 正在处理 / 上传的项不允许移除；已排队但尚未开始的项在运行中也保守禁止，
+ * 避免从 UI 删除后后台仍继续处理。
+ */
+export function removeQueueItem(id) {
+  const index = items.findIndex((item) => item.id === id);
+  if (index < 0) return false;
+  const item = items[index];
+  if (['processing', 'uploading'].includes(item.status)) return false;
+  if (running && ['queued', 'ready'].includes(item.status)) return false;
   items.splice(index, 1);
   publish();
   return true;
@@ -114,7 +135,7 @@ function updateItem(item, patch) {
   publish();
 }
 
-export async function startImport({ mode, encrypted, backendId }) {
+export async function startImport({ mode, encrypted, backendId, backendIds }) {
   if (running) throw new Error('已有导入任务正在进行');
   const pending = items.filter((item) => item.status === 'queued' || item.status === 'error' || item.status === 'cancelled');
   if (!pending.length) throw new Error('没有待处理的文件');
@@ -125,9 +146,16 @@ export async function startImport({ mode, encrypted, backendId }) {
     if (!state.unlocked) throw new Error('密钥已锁定，请先解锁');
   }
 
-  const backend = getBackend(backendId);
-  const adapter = createAdapter(backend);
-  await adapter.auth();
+  const ids = Array.isArray(backendIds) && backendIds.length
+    ? backendIds
+    : (backendId ? [backendId] : ['local']);
+  const selectedBackends = ids.map((id) => getBackend(id)).filter(Boolean);
+  if (!selectedBackends.length) throw new Error('请至少选择一个存储后端');
+  for (const backend of selectedBackends) {
+    const adapter = createAdapter(backend);
+    await adapter.auth();
+  }
+  const backend = selectedBackends[0];
 
   running = true;
   stopRequested = false;
@@ -155,8 +183,14 @@ export async function startImport({ mode, encrypted, backendId }) {
         mode,
         encrypted,
         segmentSizeMB: settings.segmentSizeMB,
+        segmentSizeMinMB: settings.segmentSizeMinMB,
+        segmentSizeMaxMB: settings.segmentSizeMaxMB,
         hlsDuration: settings.hlsDuration,
+        hlsDurationMin: settings.hlsDurationMin,
+        hlsDurationMax: settings.hlsDurationMax,
+        directoryName: item.directoryName || '',
         backend,
+        backends: selectedBackends,
         onProgress: (progress) => {
           const overall = Math.min(99, Math.round(progress.percent));
           updateItem(item, {

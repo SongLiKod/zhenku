@@ -1,13 +1,25 @@
 {
   "name": "zhenku",
-  "version": "0.1.0",
+  "version": "0.1.16",
   "private": true,
   "type": "module",
   "description": "帧库：跨端图片视频无损备份管理器（Web 客户端）",
   "scripts": {
     "start": "node scripts/serve.mjs",
     "dev": "node scripts/serve.mjs",
-    "test": "node --test tests/"
+    "test": "node --test tests/core.test.mjs tests/segmenter.test.mjs tests/security.test.mjs tests/playback.test.mjs tests/md5.test.mjs tests/settings.test.mjs tests/yike-mapping.test.mjs tests/yike-resolve.test.mjs tests/yike-paging.test.mjs",
+    "tauri": "tauri",
+    "desktop:prepare": "node scripts/prepare-desktop.mjs",
+    "desktop:dev": "npm run desktop:prepare && tauri dev",
+    "desktop:build": "npm run desktop:prepare && tauri build --no-bundle",
+    "desktop:installer": "npm run desktop:prepare && tauri build --bundles nsis",
+    "android:init": "tauri android init",
+    "android:build": "npm run desktop:prepare && tauri android build --debug --apk --target aarch64",
+    "ios:init": "tauri ios init",
+    "ios:build": "tauri ios build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
   },
   "engines": {
     "node": ">=18"

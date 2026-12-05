@@ -7,14 +7,19 @@ import {
   lock,
   syncSessionStorage
 } from './services/security.js';
-import { listMedia, mediaStats, normalizeInterruptedUploads } from './services/media.js';
+import {
+  listMedia,
+  mediaStats,
+  normalizeInterruptedUploads,
+  revokeAllPosterUrls
+} from './services/media.js';
 import { initImportQueue } from './services/import-queue.js';
 import { log } from './services/logs.js';
 import { parseRoute, navigate, refreshRoute } from './ui/router.js';
 import { icon, BRAND_MARK } from './ui/icons.js';
 import { toast } from './ui/components.js';
 import { openUnlockDialog } from './ui/key-dialogs.js';
-import { formatBytes, debounce } from './utils.js';
+import { formatBytes, debounce, escapeHtml } from './utils.js';
 
 import * as libraryPage from './ui/pages/library.js';
 import * as importPage from './ui/pages/import.js';
@@ -46,6 +51,7 @@ const view = () => document.getElementById('view');
 let cleanup = null;
 let currentRouteName = 'library';
 let lockTimer = 0;
+let lastActivityAt = Date.now();
 let booting = true;
 
 function shell() {
@@ -179,9 +185,16 @@ const refreshSidebar = debounce(async () => {
     const storageBar = document.getElementById('storageBar');
     const storagePillText = document.getElementById('storagePillText');
     const pendingBadge = document.getElementById('pendingBadge');
+    let quota = 2 * 1024 * 1024 * 1024;
+    try {
+      const estimate = await navigator.storage?.estimate?.();
+      if (estimate?.quota) quota = estimate.quota;
+    } catch {
+      /* 浏览器不支持配额查询时退回 2GB 可视化基准 */
+    }
     if (storageValue) storageValue.textContent = formatBytes(stats.sizeBytes);
     if (storageCount) storageCount.textContent = `${stats.count} 项`;
-    if (storageBar) storageBar.style.width = `${Math.min(100, (stats.sizeBytes / (2 * 1024 * 1024 * 1024)) * 100).toFixed(1)}%`;
+    if (storageBar) storageBar.style.width = `${Math.min(100, (stats.sizeBytes / quota) * 100).toFixed(1)}%`;
     if (storagePillText) storagePillText.textContent = `${backend?.name || '本机存储'}${stats.pending ? ` · ${stats.pending} 待传` : ''}`;
     if (pendingBadge) {
       pendingBadge.hidden = stats.pending === 0;
@@ -210,7 +223,7 @@ function renderError(error) {
         <div class="empty">
           <div class="empty-icon">${icon('alert', 28)}</div>
           <div class="empty-title">页面加载失败</div>
-          <div class="empty-desc">${String(error?.message || error)}</div>
+          <div class="empty-desc">${escapeHtml(error?.message || error)}</div>
           <div class="btn-row">
             <button class="btn primary" id="reloadPage">${icon('refresh')}重新载入</button>
             <a class="btn" href="#/library">${icon('library')}返回媒体库</a>
@@ -254,6 +267,11 @@ async function renderRoute({ scroll = true } = {}) {
   if (scroll) window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
+function noteActivity() {
+  lastActivityAt = Date.now();
+  armAutoLock();
+}
+
 function armAutoLock() {
   clearTimeout(lockTimer);
   const state = securityState();
@@ -271,13 +289,30 @@ function bindGlobalEvents() {
   window.addEventListener('hashchange', () => renderRoute({ scroll: true }));
   window.addEventListener('zhenku:refresh-route', () => renderRoute({ scroll: false }));
 
-  document.addEventListener('pointerdown', () => armAutoLock(), { passive: true });
-  document.addEventListener('keydown', () => armAutoLock());
+  document.addEventListener('pointerdown', noteActivity, { passive: true });
+  document.addEventListener('keydown', noteActivity);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) armAutoLock();
+    if (document.hidden) {
+      // 页面隐藏后 setTimeout 可能被浏览器节流；可见时还会按最后活动时间补充判断。
+      armAutoLock();
+      return;
+    }
+    const minutes = Number(getSettings().autoLockMinutes) || 0;
+    if (securityState().unlocked && minutes > 0 && Date.now() - lastActivityAt >= minutes * 60 * 1000) {
+      lock();
+      toast(`页面在后台超过 ${minutes} 分钟，主密钥已自动锁定`, { type: 'warn', title: '已自动锁定' });
+      return;
+    }
+    noteActivity();
   });
 
-  on('security', () => updateSecurityUI());
+  on('security', () => {
+    const state = securityState();
+    if (state.unlocked) lastActivityAt = Date.now();
+    // 锁定或切换密钥后立即回收已解密的缩略图 Blob URL，避免明文缓存残留。
+    revokeAllPosterUrls();
+    updateSecurityUI();
+  });
   on('settings', () => {
     armAutoLock();
     refreshSidebar();
@@ -335,7 +370,7 @@ async function boot() {
     app.innerHTML = `
       <div style="padding:40px;font-family:system-ui">
         <h1 style="font-size:20px">帧库启动失败</h1>
-        <p style="color:#8b95ad">${String(error?.message || error)}</p>
+        <p style="color:#8b95ad">${escapeHtml(error?.message || error)}</p>
         <button onclick="location.reload()" style="padding:8px 14px;margin-top:10px">重新载入</button>
       </div>
     `;

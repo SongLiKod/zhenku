@@ -4,14 +4,21 @@ import {
   startImport,
   stopImport,
   removeFile,
+  removeQueueItem,
   clearFinished,
   getImportItems,
   importSnapshot,
   isImporting
 } from '../../services/import-queue.js';
-import { getSettings } from '../../services/settings.js';
+import { getSettings, saveSettings } from '../../services/settings.js';
 import { getBackends } from '../../services/backends.js';
 import { securityState } from '../../services/security.js';
+import {
+  uploadSnapshot,
+  pauseUploads,
+  resumeUploads,
+  isUploadsPaused
+} from '../../services/upload.js';
 import { generateDemoImage, generateDemoVideo, probeFile } from '../../core/metadata.js';
 import { ensureUnlocked } from '../../ui/key-dialogs.js';
 import {
@@ -28,7 +35,7 @@ import { navigate } from '../../ui/router.js';
 const state = {
   mode: 'custom',
   encrypted: false,
-  backendId: 'local'
+  backendIds: ['local']
 };
 
 export async function render(root, params = {}) {
@@ -36,9 +43,12 @@ export async function render(root, params = {}) {
   const backends = getBackends();
   state.mode = settings.defaultMode;
   state.encrypted = settings.defaultEncrypted;
-  state.backendId = backends.some((backend) => backend.id === settings.defaultBackendId)
-    ? settings.defaultBackendId
-    : backends[0]?.id || 'local';
+  const defaultIds = Array.isArray(settings.defaultBackendIds) ? settings.defaultBackendIds : [];
+  const validIds = defaultIds.filter((id) => backends.some((backend) => backend.id === id));
+  if (!validIds.length && settings.defaultBackendId && backends.some((backend) => backend.id === settings.defaultBackendId)) {
+    validIds.push(settings.defaultBackendId);
+  }
+  state.backendIds = validIds.length ? [...new Set(validIds)] : [backends[0]?.id || 'local'];
 
   root.innerHTML = `
     ${pageHead({
@@ -79,6 +89,7 @@ export async function render(root, params = {}) {
               <div class="card-sub" id="queueSummary">等待开始</div>
             </div>
             <div class="btn-row">
+              <button class="btn sm ghost" id="pauseUploads" hidden>${icon('pause', 13)}暂停上传</button>
               <button class="btn sm ghost" id="clearFinished" hidden>${icon('check')}清空已完成</button>
             </div>
           </div>
@@ -93,7 +104,7 @@ export async function render(root, params = {}) {
           <div class="card-head">
             <div>
               <div class="card-title">${icon('layers')}切片模式</div>
-              <div class="card-sub">每条媒体只能选择一种方案</div>
+              <div class="card-sub">选择会记住为默认值；每条媒体只能使用一种方案</div>
             </div>
           </div>
           <div class="card-body">
@@ -119,7 +130,7 @@ export async function render(root, params = {}) {
           <div class="card-head">
             <div>
               <div class="card-title">${icon('shield')}加密与密钥</div>
-              <div class="card-sub">逐媒体可选，密钥不上传云端</div>
+              <div class="card-sub">逐媒体可选，选择会记住为默认值；密钥不上传云端</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="encryptToggle" ${state.encrypted ? 'checked' : ''} />
@@ -135,13 +146,23 @@ export async function render(root, params = {}) {
           <div class="card-head">
             <div>
               <div class="card-title">${icon('server')}存储后端</div>
-              <div class="card-sub">上传逻辑通过统一适配器接入</div>
+              <div class="card-sub">选择会记住为默认值；上传逻辑通过统一适配器接入</div>
             </div>
           </div>
           <div class="card-body">
-            <select class="select" id="backendSelect">
-              ${backends.map((backend) => `<option value="${backend.id}" ${backend.id === state.backendId ? 'selected' : ''}>${escapeHtml(backend.name)} · ${escapeHtml(backend.type)}</option>`).join('')}
-            </select>
+            <div class="backend-choice-list" id="backendChoices">
+              ${backends.map((backend) => `
+                <label class="backend-choice ${state.backendIds.includes(backend.id) ? 'active' : ''}">
+                  <input type="checkbox" value="${escapeHtml(backend.id)}" ${state.backendIds.includes(backend.id) ? 'checked' : ''} />
+                  <span class="backend-choice-main">
+                    <span class="backend-choice-name">${escapeHtml(backend.name)}</span>
+                    <span class="backend-choice-type">${escapeHtml(backend.type)}</span>
+                  </span>
+                  <span class="backend-choice-mark">${icon('check', 14)}</span>
+                </label>
+              `).join('')}
+            </div>
+            <div class="field-desc" style="margin-top:8px">可多选。选择多个后端时，同一份分片会分别上传到每个后端（镜像备份）。</div>
             <div class="field-desc" id="backendHint" style="margin-top:8px"></div>
             <button class="btn sm ghost" id="manageBackends" style="margin-top:8px">${icon('settings', 13)}管理存储后端</button>
           </div>
@@ -172,10 +193,11 @@ export async function render(root, params = {}) {
   const queueList = root.querySelector('#queueList');
   const queueSummary = root.querySelector('#queueSummary');
   const clearButton = root.querySelector('#clearFinished');
+  const pauseButton = root.querySelector('#pauseUploads');
   const startButton = root.querySelector('#startButton');
   const stopButton = root.querySelector('#stopButton');
   const securityHint = root.querySelector('#securityHint');
-  const backendSelect = root.querySelector('#backendSelect');
+  const backendChoices = root.querySelector('#backendChoices');
   const backendHint = root.querySelector('#backendHint');
   const summaryList = root.querySelector('#summaryList');
   const summaryHint = root.querySelector('#summaryHint');
@@ -188,6 +210,27 @@ export async function render(root, params = {}) {
     return 20;
   }
 
+  function defaultDirectoryName(item) {
+    return String(item.name || 'media').replace(/\.[^.]+$/, '') || 'media';
+  }
+
+  /** 与 slicer 保持一致：随机分片用范围内平均值估算分片数。 */
+  function estimateSegments(item) {
+    const settings = getSettings();
+    const MB = 1024 * 1024;
+    const minMB = Math.min(200, Math.max(1, Number(settings.segmentSizeMinMB || settings.segmentSizeMB) || 8));
+    const maxMB = Math.min(200, Math.max(minMB, Number(settings.segmentSizeMaxMB || settings.segmentSizeMB) || minMB));
+    const maxChunk = maxMB * MB;
+    let chunk = ((minMB + maxMB) / 2) * MB;
+    if (state.mode === 'hls' && item.probe?.durationSec > 0) {
+      const minSec = Math.min(1800, Math.max(1, Number(settings.hlsDurationMin || settings.hlsDuration) || 6));
+      const maxSec = Math.min(1800, Math.max(minSec, Number(settings.hlsDurationMax || settings.hlsDuration) || minSec));
+      const perDuration = Math.ceil((item.size * ((minSec + maxSec) / 2)) / item.probe.durationSec);
+      chunk = Math.max(minMB * MB, Math.min(maxChunk, perDuration));
+    }
+    return Math.max(1, Math.ceil(item.size / chunk));
+  }
+
   async function probeItem(item) {
     if (item.probe || item.probing) return;
     item.probing = true;
@@ -196,7 +239,7 @@ export async function render(root, params = {}) {
     } finally {
       item.probing = false;
       drawFiles();
-      drawSummary();
+      drawMode();
     }
   }
 
@@ -226,7 +269,8 @@ export async function render(root, params = {}) {
       const metaBits = [formatBytes(item.size)];
       if (probe?.durationSec) metaBits.push(formatDuration(probe.durationSec));
       if (probe?.width && probe?.height) metaBits.push(`${probe.width}×${probe.height}`);
-      metaBits.push(`${Math.max(1, Math.ceil(item.size / (getSettings().segmentSizeMB * 1024 * 1024)))} 片`);
+      metaBits.push(`${estimateSegments(item)} 片`);
+      if (state.mode === 'hls' && probe?.hlsCompatible === false) metaBits.push('模式 B 不适用');
       const disabled = isImporting() ? 'disabled' : '';
       return `
         <div class="file-item">
@@ -234,6 +278,7 @@ export async function render(root, params = {}) {
           <div class="file-info">
             <div class="file-name truncate">${escapeHtml(item.name)}</div>
             <div class="file-meta">${metaBits.map(escapeHtml).join(' · ')}${probe?.probeNote ? ` · ${escapeHtml(probe.probeNote)}` : ''}</div>
+            <input class="input file-dir-input" data-dir-name="${item.id}" value="${escapeHtml(item.directoryName || '')}" placeholder="目录名（留空 = ${escapeHtml(defaultDirectoryName(item))}）" ${disabled} />
           </div>
           <button class="file-remove" data-remove="${item.id}" title="移除" ${disabled}>${icon('x', 14)}</button>
         </div>
@@ -253,6 +298,12 @@ export async function render(root, params = {}) {
         removeFile(button.dataset.remove);
       });
     });
+    fileList.querySelectorAll('[data-dir-name]').forEach((input) => {
+      input.addEventListener('input', () => {
+        const item = getImportItems().find((entry) => entry.id === input.dataset.dirName);
+        if (item) item.directoryName = input.value;
+      });
+    });
 
     for (const item of items) {
       if (!item.probe && !item.probing && !['done', 'processing'].includes(item.status)) probeItem(item);
@@ -270,17 +321,23 @@ export async function render(root, params = {}) {
     const settings = getSettings();
     const pending = items.filter((item) => ['queued', 'error', 'cancelled'].includes(item.status));
     const totalBytes = pending.reduce((sum, item) => sum + item.size, 0);
-    const estimated = pending.reduce((sum, item) => sum + Math.max(1, Math.ceil(item.size / (settings.segmentSizeMB * 1024 * 1024))), 0);
-    const backend = backends.find((entry) => entry.id === backendSelect.value) || backends[0];
+    const estimated = pending.reduce((sum, item) => sum + estimateSegments(item), 0);
+    const selected = selectedBackends();
+    const backendNames = selected.map((entry) => entry.name).join(' + ');
+    const minMB = Math.min(200, Math.max(1, Number(settings.segmentSizeMinMB || settings.segmentSizeMB) || 8));
+    const maxMB = Math.min(200, Math.max(minMB, Number(settings.segmentSizeMaxMB || settings.segmentSizeMB) || minMB));
+    const minSec = Math.min(1800, Math.max(1, Number(settings.hlsDurationMin || settings.hlsDuration) || 6));
+    const maxSec = Math.min(1800, Math.max(minSec, Number(settings.hlsDurationMax || settings.hlsDuration) || minSec));
 
     summaryList.innerHTML = `
       <div class="info-row"><span class="info-key">待处理</span><span class="info-val">${pending.length} 项</span></div>
       <div class="info-row"><span class="info-key">总大小</span><span class="info-val">${formatBytes(totalBytes)}</span></div>
       <div class="info-row"><span class="info-key">预估分片</span><span class="info-val">${estimated} 片</span></div>
-      <div class="info-row"><span class="info-key">单片上限</span><span class="info-val">${settings.segmentSizeMB} MB</span></div>
+      <div class="info-row"><span class="info-key">分片大小范围</span><span class="info-val">${minMB}–${maxMB} MB · 随机</span></div>
+      ${state.mode === 'hls' ? `<div class="info-row"><span class="info-key">HLS 时长范围</span><span class="info-val">${minSec}–${maxSec} s · 随机</span></div>` : ''}
       <div class="info-row"><span class="info-key">切片模式</span><span class="info-val">${state.mode === 'hls' ? '模式 B · HLS' : '模式 A · 自定义'}</span></div>
       <div class="info-row"><span class="info-key">加密</span><span class="info-val">${state.encrypted ? '开启' : '关闭'}</span></div>
-      <div class="info-row"><span class="info-key">目标后端</span><span class="info-val">${escapeHtml(backend?.name || '未选择')}</span></div>
+      <div class="info-row"><span class="info-key">目标后端</span><span class="info-val">${escapeHtml(backendNames || '未选择')}${selected.length > 1 ? ' · 镜像' : ''}</span></div>
     `;
     startButton.innerHTML = `${icon('zap')}${isImporting() ? '正在处理…' : `开始备份${pending.length ? `（${pending.length} 项）` : ''}`}`;
     startButton.disabled = isImporting() || pending.length === 0;
@@ -292,9 +349,16 @@ export async function render(root, params = {}) {
 
   function drawMode() {
     root.querySelectorAll('[data-mode]').forEach((card) => card.classList.toggle('active', card.dataset.mode === state.mode));
-    modeHint.innerHTML = state.mode === 'hls'
-      ? `${icon('alert', 16)}<div>模式 B 适合 H.264/H.265 MP4。Web 演示版会生成 m3u8 索引与分片清单，但播放仍由客户端解密重组，不等同于标准 HLS 播放。</div>`
-      : `${icon('sparkles', 16)}<div>模式 A 对容器与编码几乎无要求，适合需要强私有加密与最大兼容性的素材。</div>`;
+    if (state.mode === 'hls') {
+      const pending = getImportItems().filter((item) => ['queued', 'error', 'cancelled'].includes(item.status));
+      const incompatible = pending.filter((item) => item.probe?.hlsCompatible === false);
+      modeHint.innerHTML = `${icon('alert', 16)}<div>
+        模式 B 适合 H.264/H.265 MP4。Web 演示版会生成 m3u8 索引与分片清单，但播放仍由客户端解密重组，不等同于标准 HLS 播放。
+        ${incompatible.length ? `<br><strong>${incompatible.length} 个待处理文件的容器不适合模式 B</strong>，建议改用模式 A：${incompatible.slice(0, 3).map((item) => escapeHtml(item.name)).join('、')}${incompatible.length > 3 ? ' 等' : ''}。` : ''}
+      </div>`;
+    } else {
+      modeHint.innerHTML = `${icon('sparkles', 16)}<div>模式 A 对容器与编码几乎无要求，适合需要强私有加密与最大兼容性的素材。</div>`;
+    }
     drawSummary();
   }
 
@@ -312,15 +376,32 @@ export async function render(root, params = {}) {
     drawSummary();
   }
 
+  function selectedBackends() {
+    return state.backendIds
+      .map((id) => backends.find((entry) => entry.id === id))
+      .filter(Boolean);
+  }
+
   function drawBackendHint() {
-    const backend = backends.find((entry) => entry.id === backendSelect.value);
-    if (!backend) {
-      backendHint.textContent = '未找到后端';
+    const selected = selectedBackends();
+    if (!selected.length) {
+      backendHint.textContent = '请至少选择一个存储后端';
       return;
     }
+    if (selected.length > 1) {
+      backendHint.textContent = `已选择 ${selected.length} 个后端：${selected.map((entry) => entry.name).join('、')}。同一份分片会分别上传到每个后端（镜像备份）。`;
+      return;
+    }
+    const backend = selected[0];
     backendHint.textContent = backend.type === 'yike'
-      ? (backend.config?.token ? '一刻相册：已配置授权令牌（演示适配器，不会发起真实网络请求）' : '一刻相册：缺少授权令牌，请先在设置中补充，否则上传会失败')
-      : '本机存储：分片写入浏览器 IndexedDB 沙盒，离线可用，但不具备跨设备访问能力。';
+      ? (backend.config?.mode === 'cookie'
+        ? '一刻相册：Cookie 真实模式（非官方、实验性）。桌面端走原生网络；Web / 手机浏览器需配置同源 API 代理。'
+        : backend.config?.token
+          ? '一刻相册：已填写演示令牌（不是真实平台授权，适配器不会发起真实网络请求）'
+          : '一刻相册：未填写演示令牌。它不需要从一刻相册获取，任意至少 4 个字符即可；可在设置 → 存储后端中点击“生成占位令牌”。')
+      : backend.type === 'webdav'
+        ? `WebDAV：${backend.config?.url || '未配置地址'}。分片会真实上传到该目录；桌面端使用原生网络层，Web 端需服务端允许 CORS。`
+        : '本机存储：分片写入浏览器 IndexedDB 沙盒，离线可用，但不具备跨设备访问能力。';
   }
 
   function queueStatus(item) {
@@ -335,25 +416,35 @@ export async function render(root, params = {}) {
 
   function drawQueue() {
     const snapshot = importSnapshot();
+    const uploads = uploadSnapshot();
     const items = snapshot.items;
     const active = items.filter((item) => ['processing', 'uploading'].includes(item.status)).length;
     const done = items.filter((item) => item.status === 'done').length;
     const failed = items.filter((item) => item.status === 'error').length;
     queueCard.hidden = items.length === 0;
     clearButton.hidden = !items.some((item) => ['done', 'error'].includes(item.status));
+    const hasUploadWork = uploads.items.some((item) => ['queued', 'uploading'].includes(item.status));
+    pauseButton.hidden = !hasUploadWork;
+    pauseButton.innerHTML = isUploadsPaused()
+      ? `${icon('play', 13)}继续上传`
+      : `${icon('pause', 13)}暂停上传`;
 
     queueSummary.textContent = items.length
-      ? `${active ? `${active} 项进行中 · ` : ''}${done} 完成 · ${failed} 失败`
+      ? `${active ? `${active} 项进行中 · ` : ''}${done} 完成 · ${failed} 失败${uploads.paused ? ' · 上传已暂停' : ''}`
       : '等待开始';
 
     queueList.innerHTML = items.map((item) => {
       const percent = item.status === 'uploading' ? (item.uploadPercent || 0) : (item.progress || 0);
       const uploadInfo = item.status === 'uploading' ? ` · 上传 ${item.uploadPercent || 0}%` : '';
+      const canRemove = !['processing', 'uploading'].includes(item.status) && !(isImporting() && ['queued', 'ready'].includes(item.status));
       return `
         <div class="queue-item ${item.status === 'done' ? 'done' : item.status === 'error' ? 'err' : ''}">
           <div class="queue-head">
             <span class="queue-name truncate">${escapeHtml(item.name)}</span>
-            <span class="queue-status">${queueStatus(item)}${uploadInfo}</span>
+            <span class="queue-head-side">
+              <span class="queue-status">${queueStatus(item)}${uploadInfo}</span>
+              <button class="queue-remove" data-remove-queue="${item.id}" title="${canRemove ? '从队列移除' : '任务进行中，暂不能移除'}" aria-label="从队列移除" ${canRemove ? '' : 'disabled'}>${icon('trash', 13)}</button>
+            </span>
           </div>
           <div class="progress"><i style="width:${Math.max(2, Math.min(100, percent))}%"></i></div>
           <div class="queue-sub">
@@ -367,6 +458,27 @@ export async function render(root, params = {}) {
 
     queueList.querySelectorAll('[data-open-media]').forEach((button) => {
       button.addEventListener('click', () => navigate(`/media/${button.dataset.openMedia}`));
+    });
+    queueList.querySelectorAll('[data-remove-queue]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const item = getImportItems().find((entry) => entry.id === button.dataset.removeQueue);
+        const removed = removeQueueItem(button.dataset.removeQueue);
+        if (!removed) {
+          toast('当前任务正在处理或上传，暂不能移除', { type: 'warn' });
+          return;
+        }
+        if (item) {
+          const url = thumbUrls.get(item.id);
+          if (url) {
+            URL.revokeObjectURL(url);
+            thumbUrls.delete(item.id);
+          }
+        }
+        toast('已从处理队列移除', { type: 'ok' });
+        drawFiles();
+        drawSummary();
+        drawQueue();
+      });
     });
   }
 
@@ -479,17 +591,28 @@ export async function render(root, params = {}) {
     if (!card) return;
     state.mode = card.dataset.mode;
     drawMode();
+    saveSettings({ defaultMode: state.mode }).catch(() => {});
   });
 
   encryptToggle?.addEventListener('change', () => {
     state.encrypted = encryptToggle.checked;
     drawSecurity();
+    saveSettings({ defaultEncrypted: state.encrypted }).catch(() => {});
   });
 
-  backendSelect?.addEventListener('change', () => {
-    state.backendId = backendSelect.value;
+  backendChoices?.addEventListener('change', (event) => {
+    if (!event.target.matches('input[type="checkbox"]')) return;
+    const selected = [...backendChoices.querySelectorAll('input:checked')].map((input) => input.value);
+    state.backendIds = selected;
+    backendChoices.querySelectorAll('.backend-choice').forEach((label) => {
+      label.classList.toggle('active', Boolean(label.querySelector('input')?.checked));
+    });
     drawBackendHint();
     drawSummary();
+    saveSettings({
+      defaultBackendIds: state.backendIds,
+      defaultBackendId: state.backendIds[0] || ''
+    }).catch(() => {});
   });
 
   root.querySelector('#manageBackends')?.addEventListener('click', () => navigate('/settings?section=backends'));
@@ -504,13 +627,16 @@ export async function render(root, params = {}) {
       const unlocked = await ensureUnlocked('开始加密备份前需要主密钥');
       if (!unlocked) return;
     }
-    state.backendId = backendSelect.value;
+    if (!state.backendIds.length) {
+      toast('请至少选择一个存储后端', { type: 'warn' });
+      return;
+    }
     try {
       startButton.disabled = true;
       await startImport({
         mode: state.mode,
         encrypted: state.encrypted,
-        backendId: state.backendId
+        backendIds: state.backendIds
       });
     } catch (error) {
       toast(error.message, { type: 'err', title: '无法开始备份' });
@@ -518,6 +644,17 @@ export async function render(root, params = {}) {
     }
     drawFiles();
     drawSummary();
+    drawQueue();
+  });
+
+  pauseButton.addEventListener('click', () => {
+    if (isUploadsPaused()) {
+      resumeUploads();
+      toast('上传队列已继续', { type: 'ok' });
+    } else {
+      pauseUploads();
+      toast('上传队列已暂停，当前分片完成后停止继续上传', { type: 'warn' });
+    }
     drawQueue();
   });
 

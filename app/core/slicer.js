@@ -100,6 +100,9 @@ function runWorker(file, params, handlers) {
       file,
       mediaId: params.mediaId,
       chunkSizeBytes: params.chunkSizeBytes,
+      chunkSizeMinBytes: params.chunkSizeMinBytes,
+      chunkSizeMaxBytes: params.chunkSizeMaxBytes,
+      durationRangeSec: params.durationRangeSec || null,
       encrypted: params.encrypted,
       keyRaw: params.keyRaw ? params.keyRaw.slice() : null,
       durationSec: params.durationSec
@@ -111,6 +114,9 @@ async function runInline(file, params, handlers) {
   for await (const segment of createSegments(file, {
     mediaId: params.mediaId,
     chunkSizeBytes: params.chunkSizeBytes,
+    chunkSizeMinBytes: params.chunkSizeMinBytes,
+    chunkSizeMaxBytes: params.chunkSizeMaxBytes,
+    durationRangeSec: params.durationRangeSec || null,
     encrypted: params.encrypted,
     key: params.keyRaw,
     durationSec: params.durationSec,
@@ -137,12 +143,20 @@ export async function sliceAndStore(file, options = {}) {
     mode = 'custom',
     encrypted = false,
     segmentSizeMB = 8,
+    segmentSizeMinMB = null,
+    segmentSizeMaxMB = null,
     hlsDuration = 6,
+    hlsDurationMin = null,
+    hlsDurationMax = null,
+    directoryName = '',
     backend = { id: 'local', type: 'local' },
+    backends = null,
     onProgress = () => {}
   } = options;
 
   if (!file || !file.size) throw new Error('文件为空或不可读取');
+  const selectedBackends = Array.isArray(backends) && backends.length ? backends : [backend];
+  const primaryBackend = selectedBackends[0] || backend;
 
   if (encrypted) {
     const state = securityState();
@@ -165,8 +179,24 @@ export async function sliceAndStore(file, options = {}) {
 
   const key = encrypted ? requireMasterKey() : null;
   const mediaId = await uniqueMediaId();
-  const chunkSizeBytes = Math.max(256 * 1024, Number(segmentSizeMB) * 1024 * 1024);
-  const expectedTotal = Math.max(1, Math.ceil(file.size / chunkSizeBytes));
+  const MB = 1024 * 1024;
+  const maxSizeMB = Math.min(200, Math.max(1, Number(segmentSizeMaxMB || segmentSizeMB) || 8));
+  const minSizeMB = Math.min(
+    maxSizeMB,
+    Math.max(1, Number(segmentSizeMinMB || segmentSizeMB) || maxSizeMB)
+  );
+  const configuredMinBytes = minSizeMB * MB;
+  const configuredMaxBytes = Math.max(configuredMinBytes, maxSizeMB * MB);
+  const maxHlsDuration = Math.min(1800, Math.max(1, Number(hlsDurationMax || hlsDuration) || 6));
+  const minHlsDuration = Math.min(
+    maxHlsDuration,
+    Math.max(1, Number(hlsDurationMin || hlsDuration) || maxHlsDuration)
+  );
+  const durationRangeSec = mode === 'hls'
+    ? { min: minHlsDuration, max: maxHlsDuration }
+    : null;
+  const randomized = configuredMinBytes !== configuredMaxBytes
+    || (mode === 'hls' && minHlsDuration !== maxHlsDuration);
   const segments = [];
 
   const cipher = encrypted ? manifestCipherInfo(key) : null;
@@ -207,7 +237,10 @@ export async function sliceAndStore(file, options = {}) {
   try {
     const params = {
       mediaId,
-      chunkSizeBytes,
+      chunkSizeBytes: configuredMaxBytes,
+      chunkSizeMinBytes: configuredMinBytes,
+      chunkSizeMaxBytes: configuredMaxBytes,
+      durationRangeSec,
       encrypted,
       keyRaw: key,
       durationSec: meta.durationSec
@@ -226,8 +259,9 @@ export async function sliceAndStore(file, options = {}) {
       }
     }
 
-    if (segments.length !== expectedTotal) {
-      throw new Error(`分片数量异常：预期 ${expectedTotal}，实际 ${segments.length}`);
+    const totalBytes = segments.reduce((sum, segment) => sum + segment.sizeBytes, 0);
+    if (totalBytes !== file.size) {
+      throw new Error(`分片字节总数异常：预期 ${file.size}，实际 ${totalBytes}`);
     }
     segments.sort((a, b) => a.index - b.index);
 
@@ -277,18 +311,26 @@ export async function sliceAndStore(file, options = {}) {
         width: meta.width,
         height: meta.height,
         frameRate: meta.frameRate,
+        bitRate: meta.bitRate || 0,
+        hlsCompatible: meta.hlsCompatible,
+        hlsReason: meta.hlsReason,
         sizeBytes: meta.sizeBytes,
         probeNote: meta.probeNote || null
       },
       segments,
       poster,
+      storageDirectory: directoryName || null,
       slice: {
-        segmentSizeBytes: chunkSizeBytes,
-        hlsDurationSec: mode === 'hls' ? Number(hlsDuration) || 6 : null
+        segmentSizeBytes: Math.max(1, Math.round(file.size / segments.length)),
+        configuredSegmentSizeBytes: configuredMaxBytes,
+        segmentSizeRangeBytes: { minBytes: configuredMinBytes, maxBytes: configuredMaxBytes },
+        hlsDurationSec: mode === 'hls' ? maxHlsDuration : null,
+        hlsDurationRangeSec: mode === 'hls' ? durationRangeSec : null,
+        randomized
       },
       backend: {
-        backendType: backend.type,
-        backendRef: backend.id
+        backendType: primaryBackend.type,
+        backendRef: primaryBackend.id
       }
     });
     validateManifest(manifest);
@@ -307,10 +349,17 @@ export async function sliceAndStore(file, options = {}) {
       durationSec: meta.durationSec,
       width: meta.width,
       height: meta.height,
+      bitRate: meta.bitRate || 0,
+      frameRate: meta.frameRate || null,
+      hlsCompatible: meta.hlsCompatible,
+      subjectToHlsWarning: mode === 'hls' && meta.hlsCompatible === false,
       mode,
       encrypted,
-      backendId: backend.id,
-      backendType: backend.type,
+      directoryName: directoryName || '',
+      backendId: primaryBackend.id,
+      backendIds: selectedBackends.map((entry) => entry.id),
+      backendType: primaryBackend.type,
+      backendRef: primaryBackend.id,
       status: 'ready',
       segmentCount: segments.length,
       uploadedSegments: 0,

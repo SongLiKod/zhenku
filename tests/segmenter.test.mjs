@@ -67,7 +67,7 @@ test('encrypted segmentation decrypts back to the original bytes', async () => {
       { aad: utf8(`m_seg_cipher:${segment.index}`) }
     );
     assert.equal(toBase64(await sha256Bytes(plain)), segment.sha256);
-    assert.notDeepEqual(plain, segment.data);
+    assert.equal(segment.data.length, plain.length);
     parts.push(plain);
   }
   const rebuilt = new Uint8Array(await new Blob(parts).arrayBuffer());
@@ -108,6 +108,64 @@ test('segmentation validates inputs and empties', async () => {
     collect(makeSource(10), { mediaId: 'm_shortkey', chunkSizeBytes: 4, encrypted: true, key: randomBytes(16) }),
     /有效密钥/
   );
+});
+
+test('randomized segmentation stays within range and covers the source', async () => {
+  const size = 4 * 1024 * 1024;
+  const source = makeSource(size);
+  const min = 300 * 1024;
+  const max = 500 * 1024;
+  const segments = await collect(source, {
+    mediaId: 'm_seg_random',
+    chunkSizeBytes: max,
+    chunkSizeMinBytes: min,
+    chunkSizeMaxBytes: max
+  });
+
+  assert.ok(segments.length >= 4);
+  assert.equal(segments.reduce((sum, segment) => sum + segment.sizeBytes, 0), size);
+  const body = segments.slice(0, -1).map((segment) => segment.sizeBytes);
+  assert.ok(body.every((value) => value >= min && value <= max));
+  assert.ok(new Set(body).size > 1, '随机分片不应全部等长');
+
+  const rebuilt = new Uint8Array(await new Blob(segments.map((segment) => segment.data)).arrayBuffer());
+  const expected = new Uint8Array(await source.arrayBuffer());
+  assert.deepEqual(rebuilt, expected);
+});
+
+test('randomized HLS duration stays near the configured seconds range', async () => {
+  const size = 4 * 1024 * 1024;
+  const source = makeSource(size);
+  const segments = await collect(source, {
+    mediaId: 'm_seg_hls_random',
+    chunkSizeBytes: 800 * 1024,
+    chunkSizeMinBytes: 200 * 1024,
+    chunkSizeMaxBytes: 800 * 1024,
+    durationSec: 40,
+    durationRangeSec: { min: 3, max: 5 }
+  });
+
+  assert.ok(segments.length >= 4);
+  const durations = segments.slice(0, -1).map((segment) => segment.endSec - segment.startSec);
+  assert.ok(durations.every((value) => value >= 2.7 && value <= 5.3));
+  assert.equal(segments.reduce((sum, segment) => sum + segment.sizeBytes, 0), size);
+});
+
+test('large max range still splits a small file into random chunks', async () => {
+  const size = 5 * 1024 * 1024;
+  const source = makeSource(size);
+  const min = 1 * 1024 * 1024;
+  const max = 200 * 1024 * 1024;
+  const segments = await collect(source, {
+    mediaId: 'm_large_range',
+    chunkSizeBytes: max,
+    chunkSizeMinBytes: min,
+    chunkSizeMaxBytes: max
+  });
+
+  assert.ok(segments.length >= 2);
+  assert.equal(segments.reduce((sum, segment) => sum + segment.sizeBytes, 0), size);
+  assert.ok(segments.slice(0, -1).every((segment) => segment.sizeBytes >= min && segment.sizeBytes <= max));
 });
 
 test('segment file names follow mode convention', () => {

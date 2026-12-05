@@ -1,5 +1,6 @@
 import {
   dbAll,
+  dbAllKeys,
   dbDelete,
   dbGet,
   dbPut,
@@ -13,7 +14,8 @@ import {
 } from '../db.js';
 import { emit } from '../bus.js';
 import { createAdapter } from '../adapters/index.js';
-import { getBackend } from './backends.js';
+import { getBackend, backendIdsOf } from './backends.js';
+import { cancelUpload } from './upload.js';
 import {
   checkManifestFingerprint,
   isUnlocked,
@@ -99,10 +101,21 @@ export async function normalizeInterruptedUploads() {
 export async function deleteMedia(id) {
   const media = await dbGet('media', id);
   if (!media) return false;
-  const adapter = createAdapter(getBackend(media.backendId));
-  await adapter.removePrefix(mediaPrefix(media.backendId, id)).catch(() => 0);
+  // 先取消排队/进行中的上传，避免删除后任务把媒体记录重新写回。
+  cancelUpload(id);
+  const backendIds = backendIdsOf(media);
+  for (const backendId of backendIds) {
+    try {
+      const adapter = createAdapter(getBackend(backendId));
+      await adapter.removePrefix(mediaPrefix(backendId, id), media).catch(() => 0);
+    } catch {
+      /* 单个后端删除失败不影响其它后端和本地清理 */
+    }
+  }
   await deleteBlobsByPrefix(mediaPrefix('staging', id));
-  await clearMediaCache(media.backendId, id);
+  for (const backendId of backendIds) {
+    await clearMediaCache(backendId, id);
+  }
   await dbDelete('media', id);
   revokePosterUrl(id);
   await log('info', 'media', `已删除媒体：${media.fileName}`, { mediaId: id });
@@ -129,10 +142,33 @@ export async function getPosterUrl(media) {
   if (cached) return cached;
 
   const poster = media.manifest.poster;
-  const scopes = media.status === 'uploaded' ? [media.backendId, 'staging'] : ['staging', media.backendId];
+  const backendIds = backendIdsOf(media);
+  const scopes = media.status === 'uploaded'
+    ? [...backendIds, 'staging']
+    : ['staging', ...backendIds];
   let blob = null;
   for (const scope of scopes) {
     blob = await getBlob(posterKey(scope, media.id));
+    if (blob) break;
+    if (scope !== 'staging') {
+      try {
+        const adapter = createAdapter(getBackend(scope));
+        // 云端索引已经带回封面 fsid；直接按 fsid 下载，避免后端 ID 变化后找不到文件。
+        const posterFsid = media.manifest?.poster?.remote?.fsid || media.manifest?.poster?.fsid;
+        if (media.cloud && posterFsid && typeof adapter.downloadByFsid === 'function') {
+          blob = await adapter.downloadByFsid(posterFsid);
+        } else {
+          blob = await adapter.download(posterKey(scope, media.id), {
+            fileName: media.fileName,
+            directoryName: media.directoryName || '',
+            mediaId: media.id,
+            manifestFsid: media.manifest?._manifestFsid || null
+          });
+        }
+      } catch {
+        blob = null;
+      }
+    }
     if (blob) break;
   }
   if (!blob) return null;
@@ -176,6 +212,10 @@ export async function exportLibraryDocument() {
       status: media.status,
       backendId: media.backendId,
       backendType: media.backendType,
+      backendRef: media.backendRef || media.backendId,
+      directoryName: media.directoryName || '',
+      uploadedSegments: media.uploadedSegments || 0,
+      uploadedAt: media.uploadedAt || null,
       createdAt: media.createdAt,
       manifest: media.manifest
     }))
@@ -183,16 +223,20 @@ export async function exportLibraryDocument() {
 }
 
 export async function rebuildIndexFromCloud() {
-  const blobRecords = await dbAll('blobs');
-  const manifestRecords = blobRecords.filter((record) => String(record.key).endsWith('::manifest'));
+  // 只读取 manifest 记录，避免把全部分片 Blob 一次性载入内存。
+  const manifestKeys = (await dbAllKeys('blobs')).filter((key) => String(key).endsWith('::manifest'));
   const existing = new Set((await dbAll('media')).map((media) => media.id));
   let created = 0;
   let skipped = 0;
+  let scanned = 0;
 
-  for (const record of manifestRecords) {
-    const scope = String(record.key).split('::')[0];
+  for (const key of manifestKeys) {
+    const scope = String(key).split('::')[0];
     if (scope === 'staging') continue;
+    scanned++;
     try {
+      const record = await dbGet('blobs', key);
+      if (!record?.blob) continue;
       const text = await record.blob.text();
       const manifest = JSON.parse(text);
       validateManifest(manifest);
@@ -212,10 +256,15 @@ export async function rebuildIndexFromCloud() {
         durationSec: source.durationSec || 0,
         width: source.width || 0,
         height: source.height || 0,
+        bitRate: source.bitRate || 0,
+        frameRate: source.frameRate || null,
+        hlsCompatible: source.hlsCompatible,
         mode: manifest.mode,
         encrypted: Boolean(manifest.encrypted),
+        directoryName: manifest.storageDirectory || '',
         backendId: scope,
         backendType: backend.type,
+        backendRef: manifest.backend?.backendRef || scope,
         status: 'uploaded',
         segmentCount: manifest.segments.length,
         uploadedSegments: manifest.segments.length,
@@ -235,7 +284,7 @@ export async function rebuildIndexFromCloud() {
 
   await log('info', 'media', `索引重建完成：新增 ${created}，已存在 ${skipped}`);
   emit('media:changed', null);
-  return { created, skipped, scanned: manifestRecords.length };
+  return { created, skipped, scanned };
 }
 
 export async function hasUploadedCopy(media) {

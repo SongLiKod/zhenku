@@ -1,6 +1,8 @@
 import { deleteBlob, getBlob, getBlobRecord, listBlobsByPrefix, putBlob } from '../db.js';
 import { sleep } from '../utils.js';
 import { getSettings } from '../services/settings.js';
+import { WebdavAdapter } from './webdav.js';
+import { YikeCookieAdapter } from './yike-cookie.js';
 
 /**
  * 统一存储适配器接口（PRD 5.4.2）。
@@ -71,6 +73,30 @@ class BaseAdapter {
     const blob = await this.download(key);
     return URL.createObjectURL(blob);
   }
+
+  async listRemoteMedia() {
+    return [];
+  }
+
+  async downloadRaw() {
+    throw new Error('该存储后端不支持云端原始文件下载');
+  }
+
+  async buildStreamSpec() {
+    return null;
+  }
+
+  async buildRawStreamSpec() {
+    return null;
+  }
+
+  async deleteCloudItem() {
+    throw new Error('该存储后端不支持云端删除');
+  }
+
+  async renameCloudItem() {
+    throw new Error('该存储后端不支持云端重命名');
+  }
 }
 
 export class LocalAdapter extends BaseAdapter {
@@ -84,7 +110,7 @@ export class YikeAdapter extends BaseAdapter {
   async auth() {
     const token = String(this.backend.config?.token || '').trim();
     if (token.length < 4) {
-      throw new Error('一刻相册适配器未配置授权令牌，请在设置 → 存储后端中补充');
+      throw new Error('一刻相册适配器未填写演示令牌。该字段不是真实平台授权令牌，请在设置 → 存储后端中填写任意至少 4 个字符的占位字符串');
     }
     return { ok: true, tokenLength: token.length };
   }
@@ -109,7 +135,7 @@ export class YikeAdapter extends BaseAdapter {
   }
 }
 
-const RESERVED_TYPES = new Set(['s3', 'webdav']);
+const RESERVED_TYPES = new Set(['s3']);
 
 export function createAdapter(backend) {
   if (!backend) throw new Error('未选择存储后端');
@@ -120,7 +146,9 @@ export function createAdapter(backend) {
     case 'local':
       return new LocalAdapter(backend);
     case 'yike':
-      return new YikeAdapter(backend);
+      return backend.config?.mode === 'cookie' ? new YikeCookieAdapter(backend) : new YikeAdapter(backend);
+    case 'webdav':
+      return new WebdavAdapter(backend);
     default:
       throw new Error(`未知的存储后端类型：${backend.type}`);
   }

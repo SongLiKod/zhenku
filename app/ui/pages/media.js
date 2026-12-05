@@ -7,7 +7,7 @@ import {
 } from '../../services/media.js';
 import { enqueueUpload } from '../../services/upload.js';
 import { exportMedia } from '../../services/playback.js';
-import { getBackend } from '../../services/backends.js';
+import { getBackend, backendIdsOf } from '../../services/backends.js';
 import { securityState } from '../../services/security.js';
 import { buildHlsPlaylist, manifestFileName, modeShort } from '../../core/manifest.js';
 import {
@@ -27,6 +27,7 @@ import {
   debounce,
   downloadBlob,
   escapeHtml,
+  formatBitRate,
   formatBytes,
   formatDate,
   formatDuration,
@@ -60,6 +61,7 @@ function previewMarkup(media, posterUrl) {
 
   return `
     ${mediaTag}
+    ${posterUrl ? '<div class="preview-caption">预览图 · 原片在线播放</div>' : ''}
     ${clickable ? `
       <div class="preview-actions">
         <button class="btn sm" id="previewPlay">${icon('play', 13)}${media.kind === 'image' ? '查看原图' : '在线播放'}</button>
@@ -86,7 +88,13 @@ export async function render(root, params) {
     return;
   }
 
-  const backend = getBackend(media.backendId);
+  const backendIds = backendIdsOf(media);
+  const backendText = backendIds
+    .map((id) => {
+      const entry = getBackend(id);
+      return `${entry.name} · ${entry.type}`;
+    })
+    .join(' + ');
   const security = securityState();
   const locked = media.encrypted && !security.unlocked;
   let posterUrl = null;
@@ -163,10 +171,13 @@ export async function render(root, params) {
               ${infoRow('类型 / 容器', `${media.kind} · ${media.container || '—'}`)}
               ${infoRow('原始大小', formatBytes(media.sizeBytes))}
               ${infoRow('时长 / 分辨率', media.durationSec || media.width ? `${formatDuration(media.durationSec)} · ${media.width || '—'}×${media.height || '—'}` : '—')}
+              ${infoRow('码率 / 帧率', `${formatBitRate(media.bitRate)} · ${media.frameRate ? `${media.frameRate} fps` : '—'}`)}
               ${infoRow('切片模式', `${modeShort(media.mode)} · ${media.segmentCount} 片`)}
               ${infoRow('加密', media.encrypted ? '开启' : '关闭', { className: media.encrypted ? 'text-warn' : '' })}
               ${media.encrypted ? infoRow('密钥指纹', `<span class="fingerprint">${escapeHtml(fingerprint)}</span>`, { html: true }) : ''}
-              ${infoRow('存储后端', `${backend.name} · ${backend.type}`)}
+              ${infoRow('存储后端', `${backendText}${backendIds.length > 1 ? ' · 多后端镜像' : ''}`)}
+              ${infoRow('存储目录 / 相册', media.directoryName || '默认（文件名）')}
+              ${infoRow('后端引用', media.backendRef || media.backendId || '—')}
               ${infoRow('上传状态', `${media.uploadedSegments || 0} / ${media.segmentCount} 片`, { className: media.status === 'uploaded' ? 'text-ok' : 'text-warn' })}
               ${infoRow('创建时间', formatDate(media.createdAt))}
               ${media.uploadedAt ? infoRow('完成上传', formatDate(media.uploadedAt)) : ''}
@@ -206,15 +217,19 @@ export async function render(root, params) {
   const previewPlay = root.querySelector('#previewPlay');
   const goPlay = async () => {
     if (media.encrypted && !securityState().unlocked) {
-      const unlocked = await ensureUnlocked('播放加密素材需要先解锁密钥');
+      const unlocked = await ensureUnlocked('播放加密素材需要先解锁密钥', media.manifest);
       if (!unlocked) return;
     }
     navigate(`/play/${media.id}`);
   };
   playButton?.addEventListener('click', goPlay);
   previewPlay?.addEventListener('click', goPlay);
+  root.querySelector('#detailPreview')?.addEventListener('click', (event) => {
+    if (event.target.closest('button')) return;
+    if (['image', 'video'].includes(media.kind)) goPlay();
+  });
   root.querySelector('#unlockFromDetail')?.addEventListener('click', async () => {
-    const unlocked = await ensureUnlocked('解锁后查看缩略图与媒体信息');
+    const unlocked = await ensureUnlocked('解锁后查看缩略图与媒体信息', media.manifest);
     if (unlocked) refreshRoute();
   });
 
@@ -278,7 +293,7 @@ export async function render(root, params) {
   const exportProgressText = root.querySelector('#exportProgressText');
   exportButton?.addEventListener('click', async () => {
     if (media.encrypted && !securityState().unlocked) {
-      const unlocked = await ensureUnlocked('导出加密原文件需要先解锁密钥');
+      const unlocked = await ensureUnlocked('导出加密原文件需要先解锁密钥', media.manifest);
       if (!unlocked) return;
     }
     const previous = exportButton.innerHTML;

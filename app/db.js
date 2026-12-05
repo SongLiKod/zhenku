@@ -74,6 +74,26 @@ export async function dbPut(store, value) {
   return result;
 }
 
+/**
+ * 仅当记录已存在时更新；查询与写入在同一事务内完成，避免删除/写入竞态。
+ * 返回是否实际写入。
+ */
+export async function dbPutIfExists(store, key, value) {
+  const db = await openDatabase();
+  const tx = db.transaction(store, 'readwrite');
+  const objectStore = tx.objectStore(store);
+  let existed = false;
+  const request = objectStore.get(key);
+  request.onsuccess = () => {
+    if (request.result !== undefined) {
+      existed = true;
+      objectStore.put(value);
+    }
+  };
+  await transactionDone(tx);
+  return existed;
+}
+
 export async function dbAdd(store, value) {
   const db = await openDatabase();
   const tx = db.transaction(store, 'readwrite');
@@ -112,6 +132,28 @@ export async function dbCount(store) {
   const db = await openDatabase();
   const tx = db.transaction(store, 'readonly');
   return requestToPromise(tx.objectStore(store).count());
+}
+
+/**
+ * 只统计记录里的 size 字段，避免调用 dbAll 把全部分片 Blob 一次性读入内存。
+ */
+export async function dbUsage(store) {
+  const db = await openDatabase();
+  const tx = db.transaction(store, 'readonly');
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const request = tx.objectStore(store).openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) {
+        resolve(total);
+        return;
+      }
+      total += Number(cursor.value?.size) || 0;
+      cursor.continue();
+    };
+    request.onerror = () => reject(request.error || new Error('无法统计本地存储占用'));
+  });
 }
 
 /* ---------------- kv helpers ---------------- */

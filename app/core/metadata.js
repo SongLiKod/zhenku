@@ -10,18 +10,42 @@ function withTimeout(promise, ms, message) {
   ]);
 }
 
+// Web 端无法读取编码器与关键帧信息，只能按容器给出模式 B 的适用性提示。
+const HLS_CONTAINERS = new Set(['MP4', 'M4V', 'MOV', 'TS', 'M2TS', 'M4A', 'AAC', 'MP3']);
+
+function hlsSuitability(kind, container) {
+  if (kind === 'image') {
+    return { compatible: false, reason: '图片不需要 HLS 切片，建议使用模式 A' };
+  }
+  if (kind !== 'video' && kind !== 'audio') {
+    return { compatible: false, reason: '未知媒体类型，无法判断 HLS 兼容性' };
+  }
+  if (HLS_CONTAINERS.has(container)) {
+    return { compatible: true, reason: '容器通常可流拷贝为 HLS，仍需源文件关键帧对齐' };
+  }
+  return {
+    compatible: false,
+    reason: `模式 B 主要支持 MP4/M4V/MOV/TS，当前容器 ${container || '未知'} 建议改用模式 A`
+  };
+}
+
 export async function probeFile(file) {
   const kind = kindFromMime(file.type, file.name);
+  const container = fileExtension(file.name).toUpperCase() || 'BIN';
+  const hls = hlsSuitability(kind, container);
   const meta = {
     fileName: file.name,
     sizeBytes: file.size,
     mime: file.type || 'application/octet-stream',
     kind,
-    container: fileExtension(file.name).toUpperCase() || 'BIN',
+    container,
     durationSec: 0,
     width: 0,
     height: 0,
     frameRate: null,
+    bitRate: 0,
+    hlsCompatible: hls.compatible,
+    hlsReason: hls.reason,
     probeNote: ''
   };
 
@@ -66,6 +90,7 @@ export async function probeFile(file) {
       meta.probeNote = error.message;
       if (file.__duration) meta.durationSec = file.__duration;
     } finally {
+      if (meta.durationSec > 0) meta.bitRate = Math.round((file.size * 8) / meta.durationSec);
       URL.revokeObjectURL(url);
     }
     return meta;

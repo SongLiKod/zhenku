@@ -1,0 +1,157 @@
+import { createAdapter } from '../adapters/index.js';
+import { getBackend, backendIdsOf } from './backends.js';
+import { dbGet } from '../db.js';
+import { assembleMedia } from './playback.js';
+import { downloadBlob } from '../utils.js';
+import { isDesktop, registerStreamUrl } from '../desktop.js';
+
+const streamUrls = new Map();
+
+async function mergeBackendIds(items) {
+  return Promise.all(items.map(async (item) => {
+    if (item.raw || !item.id) return item;
+    try {
+      const local = await dbGet('media', item.id);
+      if (!local) return item;
+      const ids = [...new Set([item.backendId, ...backendIdsOf(local)])].filter(Boolean);
+      return ids.length > 1 ? { ...item, backendIds: ids, localBackendId: local.backendId || null } : item;
+    } catch {
+      return item;
+    }
+  }));
+}
+
+/**
+ * 读取云端媒体的“虚拟索引”。
+ * 只读取 manifest / 文件列表，不写入 IndexedDB，也不下载分片。
+ * options.appOnly = true 时只返回软件上传的媒体，不扫描云端普通文件。
+ */
+export async function loadCloudMedia(backendId, options = {}) {
+  const backend = getBackend(backendId);
+  const adapter = createAdapter(backend);
+  const items = await adapter.listRemoteMedia(options);
+  const warning = adapter.lastListWarning || null;
+  // 云端索引只记录当前后端的副本；如果本机有同 mediaId 的多后端记录，
+  // 合并 backendIds，让播放/预览能在某个后端副本损坏时回退到其它后端。
+  const merged = await mergeBackendIds(items);
+  const result = merged.sort((a, b) => {
+    const left = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const right = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return right - left;
+  });
+  if (warning) {
+    Object.defineProperty(result, 'warning', { value: warning, enumerable: false });
+  }
+  return result;
+}
+
+/** 只读取软件上传的云端媒体（默认列表模式），不扫描云端普通文件。 */
+export async function loadCloudAppMedia(backendId) {
+  return loadCloudMedia(backendId, { appOnly: true });
+}
+
+/** 分页读取云端普通媒体文件（“全部文件”模式），每页默认 10 项。 */
+export async function loadCloudRawPage(backendId, cursor = '', limit = 10) {
+  const backend = getBackend(backendId);
+  const adapter = createAdapter(backend);
+  if (typeof adapter.listRawMediaPage !== 'function') {
+    throw new Error('该存储后端不支持分页读取云端普通文件');
+  }
+  const page = await adapter.listRawMediaPage(cursor, limit);
+  const items = page.items || [];
+  const warning = page.warning || adapter.lastListWarning || null;
+  if (warning) {
+    Object.defineProperty(items, 'warning', { value: warning, enumerable: false });
+  }
+  return {
+    items,
+    cursor: page.cursor || null,
+    hasMore: Boolean(page.hasMore),
+    warning
+  };
+}
+
+/**
+ * 为未加密云端媒体创建虚拟 Range 流地址。
+ * 播放器只请求需要的字节，服务端再按需拉取对应分片，因此可以快速起播。
+ * 加密素材无法在服务端按字节范围解密，返回 null，走内存重组。
+ */
+export async function getCloudStreamUrl(item) {
+  if (!item || item.encrypted) return null;
+  const backendIds = [...new Set([item.backendId, ...(item.backendIds || [])])].filter(Boolean);
+  for (const backendId of backendIds) {
+    const cacheKey = `${backendId}:${item.id}:${item.raw ? 'raw' : 'media'}`;
+    if (streamUrls.has(cacheKey)) return streamUrls.get(cacheKey);
+    try {
+      const backend = getBackend(backendId);
+      const adapter = createAdapter(backend);
+      const spec = item.raw
+        ? await adapter.buildRawStreamSpec(item)
+        : await adapter.buildStreamSpec(item);
+      if (!spec || !spec.segments?.length) continue;
+
+      let url = null;
+      if (isDesktop()) {
+        url = await registerStreamUrl(spec);
+      } else {
+        try {
+          const response = await fetch('/api/stream/register', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ spec })
+          });
+          if (response.ok) {
+            const data = await response.json();
+            url = data.url || null;
+          }
+        } catch {
+          url = null;
+        }
+      }
+      if (url) {
+        streamUrls.set(cacheKey, url);
+        return url;
+      }
+    } catch {
+      /* 当前后端不可用时继续尝试下一个后端 */
+    }
+  }
+  return null;
+}
+
+/** 在线预览 / 播放：分片只在内存中重组，不落 IndexedDB。 */
+export async function previewCloudMedia(item, options = {}) {
+  if (item?.manifest) {
+    const { blob } = await assembleMedia(item, options);
+    return blob;
+  }
+  const adapter = createAdapter(getBackend(item.backendId));
+  return adapter.downloadRaw(item);
+}
+
+/** 点击“下载到本地”时才把完整文件交给系统保存；不创建本地媒体记录。 */
+export async function downloadCloudMedia(item, options = {}) {
+  const blob = await previewCloudMedia(item, options);
+  downloadBlob(blob, item.fileName || `zhenku_${item.id}`);
+  return blob.size;
+}
+
+/** 删除云端媒体（本应用分片目录 / 相册，或普通原始文件）。 */
+export async function deleteCloudItem(item) {
+  if (!item?.backendId) throw new Error('缺少云端媒体信息');
+  const adapter = createAdapter(getBackend(item.backendId));
+  if (typeof adapter.deleteCloudItem !== 'function') {
+    throw new Error('该存储后端不支持云端删除');
+  }
+  return adapter.deleteCloudItem(item);
+}
+
+/** 修改云端媒体的显示名（一刻相册会同时重命名相册）。 */
+export async function renameCloudItem(item, newName) {
+  if (!item?.backendId) throw new Error('缺少云端媒体信息');
+  const adapter = createAdapter(getBackend(item.backendId));
+  if (typeof adapter.renameCloudItem !== 'function') {
+    throw new Error('该存储后端不支持云端重命名');
+  }
+  return adapter.renameCloudItem(item, newName);
+}

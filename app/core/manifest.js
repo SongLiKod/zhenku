@@ -28,6 +28,7 @@ export function buildManifest(input) {
     source,
     segments,
     poster = null,
+    storageDirectory = null,
     slice = {},
     backend = null,
     createdAt = new Date().toISOString()
@@ -42,11 +43,16 @@ export function buildManifest(input) {
     source,
     segments,
     poster,
+    storageDirectory: storageDirectory || null,
     slice: {
-      strategy: 'byte-chunk',
+      strategy: mode === 'hls' ? 'hls-byte-chunk' : 'byte-chunk',
       segmentSizeBytes: slice.segmentSizeBytes || 0,
+      configuredSegmentSizeBytes: slice.configuredSegmentSizeBytes || slice.segmentSizeBytes || 0,
+      segmentSizeRangeBytes: slice.segmentSizeRangeBytes || null,
       segmentCount: segments.length,
       hlsDurationSec: slice.hlsDurationSec || null,
+      hlsDurationRangeSec: slice.hlsDurationRangeSec || null,
+      randomized: Boolean(slice.randomized),
       // Web Demo 说明：浏览器端无法调用 ffmpeg 做真正的 TS 封装。
       // 切片仍是逐字节无损的，播放时按索引重组；桌面/移动端可替换为真实 HLS。
       engine: slice.engine || 'web-byte-chunk',

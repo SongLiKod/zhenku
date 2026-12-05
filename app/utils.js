@@ -1,3 +1,5 @@
+import { isDesktop, saveFileNative } from './desktop.js';
+
 export function escapeHtml(value) {
   return String(value ?? '')
     .replaceAll('&', '&amp;')
@@ -18,6 +20,14 @@ export function formatBytes(bytes, decimals = 1) {
     unit++;
   } while (size >= 1024 && unit < units.length - 1);
   return `${size.toFixed(size >= 100 ? 0 : decimals)} ${units[unit]}`;
+}
+
+export function formatBitRate(bitsPerSecond) {
+  const value = Number(bitsPerSecond) || 0;
+  if (value <= 0) return '—';
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)} Mbps`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(0)} Kbps`;
+  return `${value} bps`;
 }
 
 export function formatDuration(seconds) {
@@ -87,7 +97,31 @@ export function safeFileName(name) {
   return String(name || 'media').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 120);
 }
 
+/** 云端重命名：清理非法字符，并在用户没写扩展名时沿用原扩展名。 */
+export function ensureFileExtension(name, originalName) {
+  let clean = String(name || '')
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .trim();
+  if (!clean) throw new Error('名称不能为空');
+  const match = /\.[a-z0-9]{1,8}$/i.exec(String(originalName || ''));
+  const extension = match ? match[0] : '';
+  if (extension && !/\.[a-z0-9]{1,8}$/i.test(clean)) clean += extension;
+  return clean.slice(0, 160);
+}
+
 export function downloadBlob(blob, filename) {
+  if (isDesktop()) {
+    saveFileNative(filename, blob).catch((error) => {
+      console.error('桌面端保存失败，回退到浏览器下载', error);
+      browserDownload(blob, filename);
+    });
+    return;
+  }
+  browserDownload(blob, filename);
+}
+
+function browserDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;

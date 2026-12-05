@@ -1,8 +1,11 @@
 import { on } from '../../bus.js';
 import { getMedia } from '../../services/media.js';
-import { assembleMedia, exportMedia, segmentIndexForTime } from '../../services/playback.js';
+import { assembleMedia, exportMedia, segmentIndexForTime, playbackScopes } from '../../services/playback.js';
+import { getCloudStreamUrl } from '../../services/cloud.js';
+import { getBlob, segmentKey } from '../../db.js';
 import { getBackend } from '../../services/backends.js';
 import { securityState } from '../../services/security.js';
+import { log } from '../../services/logs.js';
 import { ensureUnlocked } from '../../ui/key-dialogs.js';
 import { icon } from '../../ui/icons.js';
 import { navigate, refreshRoute } from '../../ui/router.js';
@@ -11,7 +14,9 @@ import {
   formatBytes,
   formatDuration
 } from '../../utils.js';
-import { toast } from '../../ui/components.js';
+import { pageHead, toast } from '../../ui/components.js';
+import { enhanceVideoFullscreen, resetVideoFullscreen } from '../../ui/video-fullscreen.js';
+import { enhanceImageFullscreen, closeImageLightbox } from '../../ui/image-lightbox.js';
 
 function lockedView(media) {
   return `
@@ -26,6 +31,32 @@ function lockedView(media) {
       </div>
     </div>
   `;
+}
+
+/**
+ * 未加密素材的本地流式播放：只读取分片 Blob 句柄并按顺序组合成 Blob，
+ * 不把所有字节一次性 arrayBuffer 进内存，浏览器可以边读边播。
+ */
+async function buildLocalStreamBlob(media) {
+  const segments = [...(media.manifest?.segments || [])].sort((a, b) => a.index - b.index);
+  if (!segments.length) return null;
+  const scopes = playbackScopes(media);
+  const parts = [];
+  for (const segment of segments) {
+    let blob = null;
+    for (const scope of scopes) {
+      try {
+        blob = await getBlob(segmentKey(scope, media.id, segment.index));
+      } catch {
+        blob = null;
+      }
+      if (blob) break;
+    }
+    if (!blob) return null;
+    if (segment.sizeBytes && blob.size !== Number(segment.sizeBytes)) return null;
+    parts.push(blob);
+  }
+  return new Blob(parts, { type: media.mime || 'application/octet-stream' });
 }
 
 export async function render(root, params) {
@@ -43,6 +74,48 @@ export async function render(root, params) {
       </div></div>
     `;
     root.querySelector('#playerBack')?.addEventListener('click', () => navigate('/library'));
+    return;
+  }
+
+  if (!['image', 'video', 'audio'].includes(media.kind)) {
+    root.innerHTML = `
+      <div class="detail-top">
+        <a class="back-link" href="#/media/${media.id}">${icon('arrowLeft', 15)}返回详情</a>
+      </div>
+      ${pageHead({
+        eyebrow: 'FILE BACKUP',
+        title: media.fileName,
+        sub: '该文件类型不支持浏览器内预览，但仍可完整导出原始字节。'
+      })}
+      <div class="card"><div class="card-body">
+        <div class="empty">
+          <div class="empty-icon">${icon('file', 28)}</div>
+          <div class="empty-title">无法在线预览</div>
+          <div class="empty-desc">帧库已按索引保存该文件的全部分片。浏览器无法渲染此类型，请使用「导出原文件」还原。</div>
+          <div class="btn-row">
+            <button class="btn primary" id="fileExport">${icon('download')}导出原文件</button>
+            <button class="btn" id="fileDetail">${icon('info')}媒体详情</button>
+          </div>
+        </div>
+      </div></div>
+    `;
+    root.querySelector('#fileDetail')?.addEventListener('click', () => navigate(`/media/${media.id}`));
+    root.querySelector('#fileExport')?.addEventListener('click', async (event) => {
+      if (media.encrypted && !securityState().unlocked) {
+        const unlocked = await ensureUnlocked('导出加密原文件需要先解锁密钥', media.manifest);
+        if (!unlocked) return;
+      }
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        await exportMedia(media);
+        toast('原始文件已导出', { type: 'ok', title: '导出完成' });
+      } catch (error) {
+        toast(error.message, { type: 'err', title: '导出失败' });
+      } finally {
+        button.disabled = false;
+      }
+    });
     return;
   }
 
@@ -103,8 +176,8 @@ export async function render(root, params) {
         </div>
         ${timeline}
         <div class="info-box player-note">${icon('info', 16)}<div>
-          Web 演示端会在内存中按索引拉取全部分片${media.encrypted ? '并逐片解密校验' : ''}后交给浏览器播放/预览。
-          ${media.mode === 'hls' ? '模式 B 当前使用 HLS 风格索引与客户端重组；真实 m3u8 流式播放需桌面/移动端 FFmpeg 与播放内核。' : '播放与 seek 由重组后的原始字节流提供。'}
+          未加密视频 / 音频会优先使用虚拟 Range 流或本地 Blob 流，边加载边播放；加密素材受分片级认证限制，仍需逐片解密后重组。
+          ${media.mode === 'hls' ? '模式 B 使用 HLS 风格索引；未加密时支持边加载边播放，加密时需先完成逐片解密。' : '播放与 seek 由流式读取或重组后的原始字节流提供。'}
           ${media.sizeBytes > 256 * 1024 * 1024 ? ' 该文件较大，建议在桌面端处理以避免浏览器内存压力。' : ''}
         </div></div>
       `}
@@ -115,7 +188,7 @@ export async function render(root, params) {
 
   if (locked) {
     root.querySelector('#playerUnlock')?.addEventListener('click', async () => {
-      const unlocked = await ensureUnlocked('播放加密素材需要先解锁主密钥');
+      const unlocked = await ensureUnlocked('播放加密素材需要先解锁主密钥', media.manifest);
       if (unlocked) refreshRoute();
     });
     return;
@@ -161,22 +234,25 @@ export async function render(root, params) {
     if (timeText) timeText.textContent = `${formatDuration(time)} / ${formatDuration(playerEl?.duration && Number.isFinite(playerEl.duration) ? playerEl.duration : media.durationSec)}`;
   }
 
-  function mountPlayer(blob) {
+  function mountMedia(src, { streaming = false, size = 0 } = {}) {
     if (disposed) return;
-    blobUrl = URL.createObjectURL(blob);
     const stage = root.querySelector('#playerStage');
     if (!stage) return;
     stage.innerHTML = '';
 
     if (isImage) {
       const image = document.createElement('img');
-      image.src = blobUrl;
+      image.src = src;
       image.alt = media.fileName;
       image.style.cssText = 'max-height:72vh;width:auto;margin:0 auto;display:block';
+      image.addEventListener('error', () => {
+        stage.innerHTML = `<div class="player-loading" style="position:relative;min-height:260px;background:var(--surface)"><div class="player-loading-inner"><div class="empty-icon" style="margin-bottom:0">${icon('alert', 26)}</div><div class="player-loading-title">浏览器无法预览该图片</div><div class="player-loading-sub">文件已还原，但当前浏览器不支持该图片编码（如 HEIC/AVIF）。可尝试导出后用系统看图工具打开。</div></div></div>`;
+      });
       stage.appendChild(image);
+      enhanceImageFullscreen(image, { title: media.fileName });
       stage.style.minHeight = '0';
       const info = root.querySelector('#playerSegmentInfo');
-      if (info) info.textContent = `图片原图 · ${formatBytes(blob.size)}${media.encrypted ? ' · 已解密' : ''}`;
+      if (info) info.textContent = `图片原图 · ${formatBytes(size)}${media.encrypted ? ' · 已解密' : ''}`;
       setProgress(100);
       return;
     }
@@ -185,9 +261,17 @@ export async function render(root, params) {
     playerEl.controls = true;
     playerEl.playsInline = true;
     playerEl.preload = 'auto';
-    playerEl.src = blobUrl;
+    playerEl.src = src;
     if (!isAudio) playerEl.style.background = '#000';
+    playerEl.addEventListener('error', () => {
+      const code = playerEl.error?.code || '未知';
+      toast(`浏览器无法解码该媒体（错误 ${code}）。可能是 H.265/HEVC、AVI/MKV 等当前播放器不支持的编码或容器，请导出后用系统播放器打开。`, {
+        type: 'err',
+        title: '无法播放'
+      });
+    });
     stage.appendChild(playerEl);
+    if (!isAudio) enhanceVideoFullscreen(playerEl);
 
     pips = [...root.querySelectorAll('[data-seg]')];
     pips.forEach((pip, index) => {
@@ -220,7 +304,9 @@ export async function render(root, params) {
 
     const info = root.querySelector('#playerSegmentInfo');
     if (info) {
-      info.textContent = `${media.encrypted ? '已逐片解密并校验' : '已按索引重组'} · ${segments.length} 片 · ${formatBytes(blob.size)}`;
+      info.textContent = streaming
+        ? `边加载边播放 · ${segments.length} 片${media.encrypted ? '' : ' · 未加密流'}`
+        : `${media.encrypted ? '已逐片解密并校验' : '已按索引重组'} · ${segments.length} 片 · ${formatBytes(size)}`;
     }
     playerEl.play().catch(() => {
       /* 浏览器可能阻止自动播放，用户点击原生控件即可 */
@@ -228,8 +314,57 @@ export async function render(root, params) {
     updateTimeline(0);
   }
 
+  function mountPlayer(blob, options = {}) {
+    blobUrl = URL.createObjectURL(blob);
+    mountMedia(blobUrl, { ...options, size: blob.size });
+  }
+
+  function mountStream(url) {
+    mountMedia(url, { streaming: true });
+  }
+
   async function load() {
+    const startedAt = performance.now();
     try {
+      // 未加密视频/音频优先边加载边播放：
+      // 1) 有云端副本时使用虚拟 Range 流；2) 本地分片用 Blob 句柄组合，按需读取。
+      if (!media.encrypted && !isImage) {
+        setProgress(5, '正在准备本地流式播放…');
+        const localBlob = await buildLocalStreamBlob(media);
+        if (disposed) return;
+        if (localBlob) {
+          setProgress(100, '本地分片按需读取');
+          mountPlayer(localBlob, { streaming: true });
+          await log('info', 'playback', `开始本地流式播放：${media.fileName}`, {
+            mediaId: media.id,
+            mode: media.mode,
+            encrypted: false,
+            segments: segments.length,
+            sizeBytes: localBlob.size,
+            loadMs: Math.round(performance.now() - startedAt),
+            streaming: 'local-blob'
+          });
+          return;
+        }
+        setProgress(8, '正在建立云端流式播放…');
+        const streamUrl = await getCloudStreamUrl(media).catch(() => null);
+        if (disposed) return;
+        if (streamUrl) {
+          setProgress(100, '已连接流式播放');
+          mountStream(streamUrl);
+          await log('info', 'playback', `开始流式播放：${media.fileName}`, {
+            mediaId: media.id,
+            mode: media.mode,
+            encrypted: false,
+            segments: segments.length,
+            sizeBytes: media.sizeBytes,
+            loadMs: Math.round(performance.now() - startedAt),
+            streaming: 'range'
+          });
+          return;
+        }
+      }
+
       setProgress(3, '正在读取索引与分片清单');
       const { blob } = await assembleMedia(media, {
         signal: controller.signal,
@@ -240,8 +375,17 @@ export async function render(root, params) {
       if (disposed) return;
       setProgress(100, '重组完成，正在启动播放器');
       mountPlayer(blob);
+      await log('info', 'playback', `开始播放：${media.fileName}`, {
+        mediaId: media.id,
+        mode: media.mode,
+        encrypted: media.encrypted,
+        segments: segments.length,
+        sizeBytes: blob.size,
+        loadMs: Math.round(performance.now() - startedAt)
+      });
     } catch (error) {
       if (disposed || controller.signal.aborted) return;
+      await log('warn', 'playback', `播放失败：${media.fileName} · ${error.message}`, { mediaId: media.id });
       const stage = root.querySelector('#playerStage');
       if (!stage) return;
       stage.innerHTML = `
@@ -301,6 +445,8 @@ export async function render(root, params) {
     controller.abort();
     document.removeEventListener('keydown', onKey);
     offSecurity();
+    resetVideoFullscreen();
+    closeImageLightbox();
     if (playerEl) {
       playerEl.pause();
       playerEl.removeAttribute('src');

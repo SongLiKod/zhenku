@@ -27,6 +27,7 @@ export async function render(root) {
       </div>
       <select class="select" id="scopeFilter" style="width:auto;min-height:34px">
         <option value="all">全部模块</option>
+        <option value="app">应用</option>
         <option value="slice">切片</option>
         <option value="upload">上传</option>
         <option value="playback">播放</option>
@@ -34,6 +35,8 @@ export async function render(root) {
         <option value="media">媒体</option>
         <option value="import">导入</option>
         <option value="export">导出</option>
+        <option value="cache">缓存</option>
+        <option value="backends">存储后端</option>
       </select>
       <button class="btn sm ghost" id="refreshLogs" style="margin-left:auto">${icon('refresh', 13)}刷新</button>
     </div>
