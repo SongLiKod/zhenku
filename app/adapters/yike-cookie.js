@@ -2,7 +2,7 @@ import { isDesktop, nativeHttpRequest } from '../desktop.js';
 import { dbAll, kvGet, kvSet } from '../db.js';
 import { concatBytes, sha256Bytes, toBase64, utf8 } from '../crypto/util.js';
 import { md5Hex } from '../crypto/md5.js';
-import { safeFileName, ensureFileExtension, kindFromMime } from '../utils.js';
+import { safeFileName, ensureFileExtension, kindFromMime, sleep } from '../utils.js';
 import { buildCloudMedia, buildRawCloudMedia, isMediaFileName } from '../core/cloud-media.js';
 import { validateManifest } from '../core/manifest.js';
 
@@ -26,6 +26,8 @@ const MEDIA_INFO_KEY = '7FED2719FC7E4D5602FB1D9D11AFA01B';
 const RAW_PAGE_CACHE_MS = 60 * 1000;
 const rawPageCache = new Map();
 const tokenCache = new Map();
+const MANIFEST_CACHE_MS = 30 * 60 * 1000;
+const manifestCache = new Map();
 
 function rc4Base64(key, text) {
   const keyBytes = utf8(key);
@@ -151,6 +153,39 @@ export function mappingEntryMatches(key, entry, expectedSize = null) {
   const { mediaId, role } = keyParts(key);
   if (!mediaId) return false;
   return pathMatchesRole(String(entry.path || ''), mediaId, role);
+}
+
+function buildPendingCloudMedia(manifestFile, backendId) {
+  const title = String(manifestFile.albumTitle || manifestFile.title || '云端媒体').trim();
+  const coverPath = String(manifestFile.coverPath || manifestFile.path || '');
+  const fileName = title || coverPath.split('/').pop() || '云端媒体';
+  return {
+    id: `pending_${manifestFile.fsid}`,
+    backendId,
+    backendType: 'yike',
+    directoryName: title,
+    fileName,
+    kind: kindFromMime('', coverPath || fileName),
+    mime: 'application/octet-stream',
+    sizeBytes: Number(manifestFile.size) || 0,
+    durationSec: 0,
+    width: 0,
+    height: 0,
+    frameRate: null,
+    bitRate: 0,
+    mode: 'unknown',
+    encrypted: false,
+    manifest: null,
+    status: 'uploaded',
+    segmentCount: 0,
+    createdAt: null,
+    cloud: true,
+    remote: true,
+    raw: false,
+    pending: true,
+    thumbnailUrl: manifestFile.coverThumb || null,
+    error: '索引读取失败（可能被限流）'
+  };
 }
 
 async function mapLimit(list, limit, fn) {
@@ -454,8 +489,19 @@ export class YikeCookieAdapter {
         const manifestEntry = files.find((file) => /_manifest[^/]*\.[a-z0-9]+$/i.test(String(file.path || '')));
         if (manifestEntry?.fsid) {
           try {
-            const blob = await this.downloadByFsid(manifestEntry.fsid);
-            const parsed = JSON.parse(await blob.text());
+            let parsed = null;
+            if (manifestEntry.dlink) {
+              try {
+                const response = await this.request('GET', manifestEntry.dlink);
+                if (response.status === 200) parsed = JSON.parse(response.text);
+              } catch {
+                parsed = null;
+              }
+            }
+            if (!parsed) {
+              const blob = await this.downloadByFsid(manifestEntry.fsid);
+              parsed = JSON.parse(await blob.text());
+            }
             verified = String(parsed.mediaId) === String(mediaId);
           } catch {
             verified = false;
@@ -471,37 +517,40 @@ export class YikeCookieAdapter {
         const path = String(file.path || '');
         const fsid = file.fsid ?? file.fs_id;
         if (!fsid) continue;
+        const dlink = file.dlink || null;
         const segmentMatch = /_seg_(\d+)\.[a-z0-9]+$/i.exec(path);
         if (segmentMatch) {
-          byIndex.set(Number(segmentMatch[1]), { fsid, path, size: file.size, md5: file.md5 });
+          byIndex.set(Number(segmentMatch[1]), { fsid, path, size: file.size, md5: file.md5, dlink });
         } else if (/_poster\.[a-z0-9]+$/i.test(path)) {
-          poster = { fsid, path, size: file.size };
+          poster = { fsid, path, size: file.size, dlink };
         } else if (/_manifest[^/]*\.[a-z0-9]+$/i.test(path)) {
-          manifestEntry = { fsid, path, size: file.size };
+          manifestEntry = { fsid, path, size: file.size, dlink };
         }
       }
       let attached = 0;
       for (const segment of manifest.segments || []) {
         const entry = byIndex.get(Number(segment.index));
         if (!entry) continue;
-        segment.remote = { fsid: entry.fsid, path: entry.path, size: entry.size };
+        segment.remote = { fsid: entry.fsid, path: entry.path, size: entry.size, dlink: entry.dlink };
         segment.fsid = entry.fsid;
         mapping[`${this.id}::${mediaId}::seg::${segment.index}`] = {
           fsid: entry.fsid,
           path: entry.path,
           size: entry.size,
           md5: entry.md5,
+          dlink: entry.dlink,
           albumId,
           verified: true
         };
         attached++;
       }
       if (poster) {
-        if (manifest.poster) manifest.poster.remote = { fsid: poster.fsid, path: poster.path };
+        if (manifest.poster) manifest.poster.remote = { fsid: poster.fsid, path: poster.path, dlink: poster.dlink };
         mapping[`${this.id}::${mediaId}::poster`] = {
           fsid: poster.fsid,
           path: poster.path,
           size: poster.size,
+          dlink: poster.dlink,
           albumId,
           verified: true
         };
@@ -512,6 +561,7 @@ export class YikeCookieAdapter {
           fsid: manifestEntry.fsid,
           path: manifestEntry.path,
           size: manifestEntry.size,
+          dlink: manifestEntry.dlink,
           albumId,
           verified: true
         };
@@ -622,6 +672,7 @@ export class YikeCookieAdapter {
           size: file.size,
           md5: file.md5,
           mtime: file.mtime,
+          dlink: file.dlink || null,
           albumId,
           verified: true
         };
@@ -764,7 +815,8 @@ export class YikeCookieAdapter {
       path: found.path,
       size: found.size,
       md5: found.md5,
-      mtime: found.mtime
+      mtime: found.mtime,
+      dlink: found.dlink || null
     };
     await this.saveMap();
     return mapping[key];
@@ -955,6 +1007,17 @@ export class YikeCookieAdapter {
       const hint = this.lastResolveError ? `（${this.lastResolveError}）` : '';
       throw new Error(`一刻相册文件不存在：${key}${hint}`);
     }
+    // 相册 dlink 不受 /youai/file/v2/download 的 50005 限流影响，优先使用。
+    if (item.dlink) {
+      try {
+        const response = await this.request('GET', item.dlink);
+        if (response.status === 200) {
+          return new Blob([response.bytes], { type: 'application/octet-stream' });
+        }
+      } catch {
+        /* 回退到 fsid 下载接口 */
+      }
+    }
     const data = await this.json('GET', this.url('/youai/file/v2/download', {
       clienttype: 70,
       fsid: item.fsid
@@ -974,6 +1037,78 @@ export class YikeCookieAdapter {
     const response = await this.request('GET', data.dlink);
     if (response.status !== 200) throw new Error(`一刻相册下载失败：HTTP ${response.status}`);
     return new Blob([response.bytes], { type: 'application/octet-stream' });
+  }
+
+  async manifestCacheMap() {
+    if (this._manifestKv) return this._manifestKv;
+    try {
+      this._manifestKv = (await kvGet(`yike-manifest-cache:${this.id}`, {})) || {};
+    } catch {
+      this._manifestKv = {};
+    }
+    return this._manifestKv;
+  }
+
+  /** 读取索引，带限流退避和跨设备本地缓存；失败时返回旧缓存（如果存在）。 */
+  async fetchManifest(fsid, dlink = null) {
+    const cacheKey = `${this.id}:${fsid}`;
+    const memory = manifestCache.get(cacheKey);
+    if (memory?.manifest && Date.now() - memory.time < MANIFEST_CACHE_MS) return memory.manifest;
+
+    const kv = await this.manifestCacheMap();
+    const stored = kv[String(fsid)];
+    if (stored?.manifest && Date.now() - Number(stored.time || 0) < MANIFEST_CACHE_MS) {
+      manifestCache.set(cacheKey, { time: Number(stored.time) || Date.now(), manifest: stored.manifest });
+      return stored.manifest;
+    }
+
+    let lastError = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        let text = null;
+        // 相册 dlink 不受文件下载接口的 50005 限流影响，优先使用。
+        if (dlink) {
+          try {
+            const response = await this.request('GET', dlink);
+            if (response.status === 200) text = response.text;
+          } catch {
+            text = null;
+          }
+        }
+        let manifest = null;
+        if (text) {
+          try {
+            manifest = JSON.parse(text);
+          } catch {
+            manifest = null;
+          }
+        }
+        if (!manifest) {
+          const blob = await this.downloadByFsid(fsid);
+          manifest = JSON.parse(await blob.text());
+        }
+
+        const entry = { time: Date.now(), manifest };
+        manifestCache.set(cacheKey, entry);
+        kv[String(fsid)] = entry;
+        const keys = Object.keys(kv);
+        if (keys.length > 100) {
+          keys.sort((left, right) => Number(kv[left]?.time || 0) - Number(kv[right]?.time || 0));
+          for (const key of keys.slice(0, keys.length - 100)) delete kv[key];
+        }
+        kvSet(`yike-manifest-cache:${this.id}`, kv).catch(() => {});
+        return manifest;
+      } catch (error) {
+        lastError = error;
+        const message = String(error?.message || '');
+        const retryable = /errno=50005|操作过于频繁|Too many requests|timeout|network|fetch/i.test(message);
+        if (!retryable || attempt === 3) break;
+        await sleep(900 * 2 ** attempt);
+      }
+    }
+    if (stored?.manifest) return stored.manifest;
+    if (memory?.manifest) return memory.manifest;
+    throw lastError || new Error('读取云端索引失败');
   }
 
   async listRemoteMedia(options = {}) {
@@ -1052,7 +1187,7 @@ export class YikeCookieAdapter {
     }
     const manifestFiles = [];
     const seenManifests = new Set();
-    const pushManifest = (fsid, path, size, album = null) => {
+    const pushManifest = (fsid, path, size, album = null, coverThumb = null, dlink = null) => {
       const value = String(path || '');
       if (!fsid || !/_manifest[^/]*\.(mp4|json)$/i.test(value)) return;
       if ([...localIds].some((id) => value.includes(`_${id}_manifest`))) return;
@@ -1064,7 +1199,10 @@ export class YikeCookieAdapter {
         path: value,
         size,
         albumId: album ? String(album.album_id ?? album.albumId) : null,
-        albumTitle: album?.title || null
+        albumTitle: album?.title || null,
+        coverPath: value,
+        coverThumb,
+        dlink
       });
     };
 
@@ -1072,7 +1210,7 @@ export class YikeCookieAdapter {
       const cover = album.cover_info || {};
       const coverPath = String(cover.path || '');
       if (/_manifest[^/]*\.(mp4|json)$/i.test(coverPath)) {
-        pushManifest(cover.fsid, coverPath, cover.size, album);
+        pushManifest(cover.fsid, coverPath, cover.size, album, cover.thumburl?.[0] || cover.thumburl || null, cover.dlink || null);
         continue;
       }
       // 只对看起来是本应用相册（封面是分片/封面图）的相册读取文件列表，跳过普通用户相册。
@@ -1082,7 +1220,14 @@ export class YikeCookieAdapter {
         const files = await this.listAlbumFiles(album.album_id ?? album.albumId);
         const manifestFile = files.find((file) => /_manifest[^/]*\.(mp4|json)$/i.test(String(file.path || '')));
         if (manifestFile) {
-          pushManifest(manifestFile.fsid ?? manifestFile.fs_id, manifestFile.path, manifestFile.size, album);
+          pushManifest(
+            manifestFile.fsid ?? manifestFile.fs_id,
+            manifestFile.path,
+            manifestFile.size,
+            album,
+            manifestFile.thumburl?.[0] || manifestFile.thumburl || null,
+            manifestFile.dlink || null
+          );
         }
       } catch {
         /* 单个相册失败不影响其它媒体 */
@@ -1099,10 +1244,17 @@ export class YikeCookieAdapter {
     }
 
     // 并发下载索引，避免 Web / 移动端逐个等待导致云端库几十秒才出来。
-    const built = await mapLimit(manifestFiles.slice(0, 150), 6, async (manifestFile) => {
+    // 一刻相册限流较严格，这里降低并发并在 fetchManifest 内退避重试。
+    const built = await mapLimit(manifestFiles.slice(0, 150), appOnly ? 2 : 3, async (manifestFile) => {
+      let manifest;
       try {
-        const blob = await this.downloadByFsid(manifestFile.fsid);
-        const manifest = JSON.parse(await blob.text());
+        manifest = await this.fetchManifest(manifestFile.fsid, manifestFile.dlink);
+      } catch {
+        // 索引暂时读不到（常见于 errno=50005 限流）：先展示一条“索引待读取”的占位卡片，
+        // 用户刷新/限流解除后即可加载出真实媒体，而不是跨设备完全看不到。
+        return buildPendingCloudMedia(manifestFile, this.id);
+      }
+      try {
         validateManifest(manifest);
         const mediaId = manifest.mediaId;
         const directoryName = manifest.storageDirectory || manifest.source?.fileName || '';
@@ -1362,7 +1514,7 @@ export class YikeCookieAdapter {
           ? matches.find((item) => item.size == null || Number(item.size) === expectedSize) || null
           : matches[0];
         if (found) {
-          entry = { fsid: found.fsid, path: found.path, size: found.size, md5: found.md5, mtime: found.mtime };
+          entry = { fsid: found.fsid, path: found.path, size: found.size, md5: found.md5, mtime: found.mtime, dlink: found.dlink || null };
           mapping[key] = entry;
         }
       }
@@ -1387,7 +1539,7 @@ export class YikeCookieAdapter {
         const hint = this.lastResolveError ? `（${this.lastResolveError}）` : '';
         throw new Error(`云端分片 ${segment.index} 不存在${hint}`);
       }
-      const url = await this.dlinkByFsid(entry.fsid);
+      const url = entry.dlink || await this.dlinkByFsid(entry.fsid);
       return { index: segment.index, url };
     }));
     await this.saveMap();

@@ -163,7 +163,7 @@ export async function render(root) {
           ${item.thumbnailUrl ? `<img src="${escapeHtml(item.thumbnailUrl)}" alt="" loading="lazy" />` : `<div class="poster-placeholder">${icon(kindIcon(item.kind), 30)}</div>`}
           <div class="media-badges">
             <span class="badge accent">云端</span>
-            ${item.raw ? '<span class="badge outline">原始文件</span>' : modeBadge(item.mode)}
+            ${item.pending ? '<span class="badge warn">索引待读取</span>' : item.raw ? '<span class="badge outline">原始文件</span>' : modeBadge(item.mode)}
           </div>
           ${item.encrypted ? `<div class="media-lock">${icon('lock', 13)}</div>` : ''}
           ${item.durationSec ? `<div class="media-duration">${formatDuration(item.durationSec)}</div>` : ''}
@@ -171,12 +171,12 @@ export async function render(root) {
         <div class="media-body">
           <div class="media-name-row">
             <div class="media-name truncate">${escapeHtml(item.fileName)}</div>
-            <button type="button" class="btn sm ghost cloud-more" data-cloud-actions="${escapeHtml(item.id)}" aria-label="云端操作" title="云端操作">${icon('more', 14)}</button>
+            ${item.pending ? '' : `<button type="button" class="btn sm ghost cloud-more" data-cloud-actions="${escapeHtml(item.id)}" aria-label="云端操作" title="云端操作">${icon('more', 14)}</button>`}
           </div>
           <div class="media-meta">
-            <span>${formatBytes(item.sizeBytes)}</span>
+            <span>${item.pending ? '等待刷新' : formatBytes(item.sizeBytes)}</span>
             <span class="sep"></span>
-            <span>${item.raw ? '未分片' : `${item.segmentCount} 片`}</span>
+            <span>${item.pending ? '索引读取失败' : item.raw ? '未分片' : `${item.segmentCount} 片`}</span>
             <span class="sep"></span>
             <span>${item.createdAt ? relativeTime(item.createdAt) : '云端'}</span>
           </div>
@@ -192,14 +192,14 @@ export async function render(root) {
         <div class="media-row-main">
           <div class="media-row-title truncate">${escapeHtml(item.fileName)}</div>
           <div class="media-row-meta">
-            <span>${formatBytes(item.sizeBytes)}</span>
-            <span>·</span><span>${item.raw ? '云端原始文件' : `${item.segmentCount} 片`}</span>
-            <span>·</span>${item.encrypted ? `<span class="text-warn">${icon('lock', 11)}</span>` : '<span>未加密</span>'}
+            <span>${item.pending ? '等待刷新' : formatBytes(item.sizeBytes)}</span>
+            <span>·</span><span>${item.pending ? '索引读取失败' : item.raw ? '云端原始文件' : `${item.segmentCount} 片`}</span>
+            <span>·</span>${item.pending ? '<span>稍后重试</span>' : item.encrypted ? `<span class="text-warn">${icon('lock', 11)}</span>` : '<span>未加密</span>'}
           </div>
         </div>
         <div class="media-row-side">
-          <span class="badge accent">云端</span>
-          <button type="button" class="btn sm ghost" data-cloud-actions="${escapeHtml(item.id)}" aria-label="云端操作" title="云端操作">${icon('more', 14)}</button>
+          <span class="badge ${item.pending ? 'warn' : 'accent'}">${item.pending ? '待读取' : '云端'}</span>
+          ${item.pending ? '' : `<button type="button" class="btn sm ghost" data-cloud-actions="${escapeHtml(item.id)}" aria-label="云端操作" title="云端操作">${icon('more', 14)}</button>`}
           <button class="btn sm ghost" data-cloud-open="${escapeHtml(item.id)}">${icon('chevronRight', 13)}</button>
         </div>
       </div>
@@ -272,7 +272,11 @@ export async function render(root) {
       const appItems = await loadCloudAppMedia(backendId);
       if (token !== cloudLoadToken) return false;
       state.cloudItems = appItems;
-      state.cloudWarning = appItems.warning || null;
+      const pendingCount = appItems.filter((item) => item.pending).length;
+      state.cloudWarning = [
+        appItems.warning,
+        pendingCount ? `有 ${pendingCount} 个云端媒体索引读取失败（可能被一刻相册限流），请稍后刷新重试` : null
+      ].filter(Boolean).join('；') || null;
       state.cloudLoadedBackend = backendId;
       if (state.cloudMode === 'all') {
         try {
@@ -281,7 +285,9 @@ export async function render(root) {
           state.cloudItems = mergeCloudItems(state.cloudItems, page.items);
           state.cloudCursor = page.cursor;
           state.cloudHasMoreRaw = page.hasMore;
-          if (page.warning) state.cloudWarning = page.warning;
+          if (page.warning) {
+            state.cloudWarning = [state.cloudWarning, page.warning].filter(Boolean).join('；');
+          }
         } catch (error) {
           if (token !== cloudLoadToken) return false;
           // 软件上传的媒体已经加载成功；普通文件分页失败时保留列表并显示重试，不要整页报错。
@@ -427,6 +433,13 @@ export async function render(root) {
   }
 
   async function openCloudPreview(item) {
+    if (item?.pending) {
+      toast('该云端媒体的索引尚未读取成功（可能是一刻相册限流）。请稍后点击“刷新云端”重试。', {
+        type: 'warn',
+        title: '索引待读取'
+      });
+      return;
+    }
     if (item.encrypted && !securityState().unlocked) {
       const unlocked = await ensureUnlocked('预览云端加密素材需要先解锁主密钥', item.manifest);
       if (!unlocked) return;
@@ -617,6 +630,10 @@ export async function render(root) {
 
   async function openCloudActions(item) {
     if (!item) return;
+    if (item.pending) {
+      toast('该云端媒体的索引尚未读取成功，请稍后点击“刷新云端”重试。', { type: 'warn', title: '索引待读取' });
+      return;
+    }
     const canRename = !item.raw || item.backendType === 'webdav';
     const modal = openModal({
       title: item.fileName,
