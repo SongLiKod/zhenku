@@ -1,5 +1,44 @@
 import { kvGet, kvSet } from '../db.js';
 import { emit } from '../bus.js';
+import { decryptSecret, encryptSecret, isSecretEncrypted } from './secure-config.js';
+
+const SECRET_FIELDS = ['cookie', 'password', 'token', 'bdstoken'];
+
+function hasPlaintextSecrets(list) {
+  return list.some((backend) => SECRET_FIELDS.some((field) => {
+    const value = backend?.config?.[field];
+    return value && !isSecretEncrypted(value);
+  }));
+}
+
+async function decryptBackends(list) {
+  return Promise.all(list.map(async (backend) => {
+    if (!backend?.config) return backend;
+    const config = { ...backend.config };
+    let failed = false;
+    for (const field of SECRET_FIELDS) {
+      const value = config[field];
+      if (!value || !isSecretEncrypted(value)) continue;
+      const decrypted = await decryptSecret(value);
+      if (!decrypted) failed = true;
+      config[field] = decrypted;
+    }
+    if (failed) config.__decryptFailed = true;
+    return { ...backend, config };
+  }));
+}
+
+async function encryptBackends(list) {
+  return Promise.all(list.map(async (backend) => {
+    if (!backend?.config) return backend;
+    const config = { ...backend.config };
+    delete config.__decryptFailed;
+    for (const field of SECRET_FIELDS) {
+      if (config[field]) config[field] = await encryptSecret(config[field]);
+    }
+    return { ...backend, config };
+  }));
+}
 
 export const BACKEND_TYPES = {
   local: { label: '本机目录', short: '本机', description: '浏览器 IndexedDB 沙盒目录，离线可用、换设备不可访问', beta: false },
@@ -19,6 +58,7 @@ export const LOCAL_BACKEND = {
 };
 
 let cachedBackends = null;
+let migrationAttempted = false;
 
 /**
  * 坚果云 WebDAV 的根地址固定是 https://dav.jianguoyun.com/dav/。
@@ -48,6 +88,9 @@ function normalizeWebdavConfig(backend) {
 export async function loadBackends() {
   const stored = (await kvGet('backends', null)) || [];
   let list = Array.isArray(stored) ? stored : [];
+  const needsMigration = hasPlaintextSecrets(list);
+  const shouldMigrate = needsMigration && !migrationAttempted;
+  if (shouldMigrate) migrationAttempted = true;
   let changed = false;
   list = list.map((backend) => {
     const normalized = normalizeWebdavConfig(backend);
@@ -58,8 +101,9 @@ export async function loadBackends() {
     list.unshift({ ...LOCAL_BACKEND, createdAt: new Date().toISOString() });
     changed = true;
   }
-  if (changed) await kvSet('backends', list);
+  list = await decryptBackends(list);
   cachedBackends = list;
+  if (changed || shouldMigrate) await persist(list);
   return list;
 }
 
@@ -68,7 +112,9 @@ export function getBackends() {
 }
 
 export function getBackend(id) {
-  return getBackends().find((backend) => backend.id === id) || getBackends()[0] || LOCAL_BACKEND;
+  const list = getBackends();
+  if (!id) return list[0] || LOCAL_BACKEND;
+  return list.find((backend) => backend.id === id) || null;
 }
 
 /** 媒体可能同时镜像到多个后端；旧记录没有 backendIds 时退回单后端。 */
@@ -81,7 +127,8 @@ export function backendIdsOf(media) {
 
 async function persist(list) {
   cachedBackends = list;
-  await kvSet('backends', list);
+  const stored = await encryptBackends(list);
+  await kvSet('backends', stored);
   emit('backends', list);
   return list;
 }

@@ -19,6 +19,7 @@ import { parseRoute, navigate, refreshRoute } from './ui/router.js';
 import { icon, BRAND_MARK } from './ui/icons.js';
 import { toast } from './ui/components.js';
 import { openUnlockDialog } from './ui/key-dialogs.js';
+import { APP_VERSION, loadVersionInfo } from './version.js';
 import { formatBytes, debounce, escapeHtml } from './utils.js';
 
 import * as libraryPage from './ui/pages/library.js';
@@ -84,7 +85,7 @@ function shell() {
             <span class="sm-sub" id="sideSecuritySub">${security.fingerprint ? `指纹 ${security.fingerprint}` : '密钥仅保存在本机'}</span>
           </span>
         </div>
-        <div class="side-version">帧库 v0.1.0 · schema 1.0</div>
+        <div class="side-version">帧库 v${APP_VERSION} · schema 1.0</div>
       </div>
     </aside>
     <div class="main">
@@ -344,6 +345,7 @@ function bindGlobalEvents() {
 
 async function boot() {
   try {
+    await loadVersionInfo();
     await loadSettings();
     await loadBackends();
     await initSecurity();

@@ -6,6 +6,19 @@ import { downloadBlob } from '../utils.js';
 import { isDesktop, registerStreamUrl } from '../desktop.js';
 
 const streamUrls = new Map();
+const STREAM_URL_TTL_MS = 10 * 60 * 1000;
+
+function streamCacheKey(backendId, item) {
+  return `${backendId}:${item.id}:${item.raw ? 'raw' : 'media'}`;
+}
+
+/** 清理某个媒体的虚拟流缓存（删除/播放失败/切换后端时调用）。 */
+export function clearCloudStreamUrl(item) {
+  if (!item) return;
+  for (const backendId of new Set([item.backendId, ...(item.backendIds || [])].filter(Boolean))) {
+    streamUrls.delete(streamCacheKey(backendId, item));
+  }
+}
 
 async function mergeBackendIds(items) {
   return Promise.all(items.map(async (item) => {
@@ -28,6 +41,7 @@ async function mergeBackendIds(items) {
  */
 export async function loadCloudMedia(backendId, options = {}) {
   const backend = getBackend(backendId);
+  if (!backend) throw new Error('存储后端不存在或已被删除，请重新选择云端后端');
   const adapter = createAdapter(backend);
   const items = await adapter.listRemoteMedia(options);
   const warning = adapter.lastListWarning || null;
@@ -53,6 +67,7 @@ export async function loadCloudAppMedia(backendId) {
 /** 分页读取云端普通媒体文件（“全部文件”模式），每页默认 10 项。 */
 export async function loadCloudRawPage(backendId, cursor = '', limit = 10) {
   const backend = getBackend(backendId);
+  if (!backend) throw new Error('存储后端不存在或已被删除，请重新选择云端后端');
   const adapter = createAdapter(backend);
   if (typeof adapter.listRawMediaPage !== 'function') {
     throw new Error('该存储后端不支持分页读取云端普通文件');
@@ -80,10 +95,13 @@ export async function getCloudStreamUrl(item) {
   if (!item || item.encrypted) return null;
   const backendIds = [...new Set([item.backendId, ...(item.backendIds || [])])].filter(Boolean);
   for (const backendId of backendIds) {
-    const cacheKey = `${backendId}:${item.id}:${item.raw ? 'raw' : 'media'}`;
-    if (streamUrls.has(cacheKey)) return streamUrls.get(cacheKey);
+    const cacheKey = streamCacheKey(backendId, item);
+    const cached = streamUrls.get(cacheKey);
+    if (cached && Date.now() - cached.time < STREAM_URL_TTL_MS) return cached.url;
+    if (cached) streamUrls.delete(cacheKey);
     try {
       const backend = getBackend(backendId);
+      if (!backend) continue;
       const adapter = createAdapter(backend);
       const spec = item.raw
         ? await adapter.buildRawStreamSpec(item)
@@ -109,7 +127,7 @@ export async function getCloudStreamUrl(item) {
         }
       }
       if (url) {
-        streamUrls.set(cacheKey, url);
+        streamUrls.set(cacheKey, { url, time: Date.now() });
         return url;
       }
     } catch {
@@ -125,7 +143,9 @@ export async function previewCloudMedia(item, options = {}) {
     const { blob } = await assembleMedia(item, options);
     return blob;
   }
-  const adapter = createAdapter(getBackend(item.backendId));
+  const backend = getBackend(item.backendId);
+  if (!backend) throw new Error('该云端媒体所属的存储后端已删除');
+  const adapter = createAdapter(backend);
   return adapter.downloadRaw(item);
 }
 
@@ -139,19 +159,27 @@ export async function downloadCloudMedia(item, options = {}) {
 /** 删除云端媒体（本应用分片目录 / 相册，或普通原始文件）。 */
 export async function deleteCloudItem(item) {
   if (!item?.backendId) throw new Error('缺少云端媒体信息');
-  const adapter = createAdapter(getBackend(item.backendId));
+  const backend = getBackend(item.backendId);
+  if (!backend) throw new Error('该云端媒体所属的存储后端已删除');
+  const adapter = createAdapter(backend);
   if (typeof adapter.deleteCloudItem !== 'function') {
     throw new Error('该存储后端不支持云端删除');
   }
-  return adapter.deleteCloudItem(item);
+  const result = await adapter.deleteCloudItem(item);
+  clearCloudStreamUrl(item);
+  return result;
 }
 
 /** 修改云端媒体的显示名（一刻相册会同时重命名相册）。 */
 export async function renameCloudItem(item, newName) {
   if (!item?.backendId) throw new Error('缺少云端媒体信息');
-  const adapter = createAdapter(getBackend(item.backendId));
+  const backend = getBackend(item.backendId);
+  if (!backend) throw new Error('该云端媒体所属的存储后端已删除');
+  const adapter = createAdapter(backend);
   if (typeof adapter.renameCloudItem !== 'function') {
     throw new Error('该存储后端不支持云端重命名');
   }
-  return adapter.renameCloudItem(item, newName);
+  const result = await adapter.renameCloudItem(item, newName);
+  clearCloudStreamUrl(item);
+  return result;
 }

@@ -232,10 +232,18 @@ async function processItem(mediaId) {
           mediaId: media.id,
           role: 'segment',
           index: segment.index,
-          mode: media.mode
+          mode: media.mode,
+          expectedSize: Number(segment.sizeBytes) || null,
+          sha256: segment.sha256 || null,
+          encrypted: Boolean(media.encrypted)
         };
         try {
-          const existing = await withUploadRetry(() => adapter.stat(remoteKey, segmentMeta));
+          let existing = await withUploadRetry(() => adapter.stat(remoteKey, segmentMeta));
+          // 远端可能存在旧版本/被截断的分片；大小不一致时必须重传，不能当作“已上传”。
+          if (existing && segmentMeta.expectedSize && existing.size
+            && Number(existing.size) !== Number(segmentMeta.expectedSize)) {
+            existing = null;
+          }
           if (!existing) {
             if (!segmentBlob) throw new Error(`分片 ${segment.index} 缺失，无法上传`);
             await withUploadRetry(() => adapter.upload(remoteKey, segmentBlob, segmentMeta));
@@ -259,18 +267,22 @@ async function processItem(mediaId) {
       const stagingPoster = await getBlob(posterKey('staging', media.id));
       for (const { backend, adapter } of adapters) {
         const remotePosterKey = posterKey(backend.id, media.id);
+        const poster = stagingPoster || (await getBlob(remotePosterKey));
         const posterMeta = {
           fileName: media.fileName,
           directoryName: media.directoryName || '',
           mediaId: media.id,
-          role: 'poster'
+          role: 'poster',
+          expectedSize: poster?.size || null
         };
         try {
-          if (!(await withUploadRetry(() => adapter.stat(remotePosterKey, posterMeta)))) {
-            const poster = stagingPoster || (await getBlob(remotePosterKey));
-            if (poster) {
-              await withUploadRetry(() => adapter.upload(remotePosterKey, poster, posterMeta));
-            }
+          let existing = await withUploadRetry(() => adapter.stat(remotePosterKey, posterMeta));
+          if (existing && posterMeta.expectedSize && existing.size
+            && Number(existing.size) !== Number(posterMeta.expectedSize)) {
+            existing = null;
+          }
+          if (!existing && poster) {
+            await withUploadRetry(() => adapter.upload(remotePosterKey, poster, posterMeta));
           }
         } catch (error) {
           throw new Error(`${backend.name}：${error.message}`);

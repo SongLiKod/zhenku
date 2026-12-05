@@ -2,7 +2,7 @@ import { on } from '../../bus.js';
 import { listMedia, mediaStats, revokeAllPosterUrls, getPosterUrl } from '../../services/media.js';
 import { getBackends } from '../../services/backends.js';
 import { securityState } from '../../services/security.js';
-import { loadCloudAppMedia, loadCloudRawPage, getCloudStreamUrl, previewCloudMedia, downloadCloudMedia, deleteCloudItem, renameCloudItem } from '../../services/cloud.js';
+import { loadCloudAppMedia, loadCloudRawPage, getCloudStreamUrl, clearCloudStreamUrl, previewCloudMedia, downloadCloudMedia, deleteCloudItem, renameCloudItem } from '../../services/cloud.js';
 import { ensureUnlocked } from '../../ui/key-dialogs.js';
 import {
   debounce,
@@ -34,6 +34,7 @@ const state = {
   status: 'all',
   encrypted: 'all',
   source: 'local',
+  localVisible: 30,
   cloudBackendId: '',
   cloudItems: null,
   cloudLoadedBackend: '',
@@ -117,6 +118,7 @@ export async function render(root) {
   const cloudModeSwitch = root.querySelector('#cloudModeSwitch');
   const sourceSwitch = root.querySelector('#sourceSwitch');
   let cloudObserver = null;
+  let localObserver = null;
   let cloudLoadToken = 0;
 
   function syncSourceUI() {
@@ -171,7 +173,9 @@ export async function render(root) {
         <div class="media-body">
           <div class="media-name-row">
             <div class="media-name truncate">${escapeHtml(item.fileName)}</div>
-            ${item.pending ? '' : `<button type="button" class="btn sm ghost cloud-more" data-cloud-actions="${escapeHtml(item.id)}" aria-label="云端操作" title="云端操作">${icon('more', 14)}</button>`}
+            ${item.pending
+              ? `<button type="button" class="btn sm" data-cloud-retry="${escapeHtml(item.id)}">重试</button>`
+              : `<button type="button" class="btn sm ghost cloud-more" data-cloud-actions="${escapeHtml(item.id)}" aria-label="云端操作" title="云端操作">${icon('more', 14)}</button>`}
           </div>
           <div class="media-meta">
             <span>${item.pending ? '等待刷新' : formatBytes(item.sizeBytes)}</span>
@@ -199,7 +203,9 @@ export async function render(root) {
         </div>
         <div class="media-row-side">
           <span class="badge ${item.pending ? 'warn' : 'accent'}">${item.pending ? '待读取' : '云端'}</span>
-          ${item.pending ? '' : `<button type="button" class="btn sm ghost" data-cloud-actions="${escapeHtml(item.id)}" aria-label="云端操作" title="云端操作">${icon('more', 14)}</button>`}
+          ${item.pending
+            ? `<button type="button" class="btn sm" data-cloud-retry="${escapeHtml(item.id)}">重试</button>`
+            : `<button type="button" class="btn sm ghost" data-cloud-actions="${escapeHtml(item.id)}" aria-label="云端操作" title="云端操作">${icon('more', 14)}</button>`}
           <button class="btn sm ghost" data-cloud-open="${escapeHtml(item.id)}">${icon('chevronRight', 13)}</button>
         </div>
       </div>
@@ -417,6 +423,7 @@ export async function render(root) {
         state.kind = 'all';
         state.encrypted = 'all';
         state.cloudVisible = 10;
+        state.localVisible = 30;
         searchInput.value = '';
         encryptedFilter.value = 'all';
         root.querySelectorAll('[data-kind]').forEach((chip) => chip.classList.toggle('active', chip.dataset.kind === 'all'));
@@ -538,6 +545,7 @@ export async function render(root) {
           let fallingBack = false;
           mediaElement?.addEventListener('error', async () => {
             if (closed) return;
+            clearCloudStreamUrl(item);
             const code = mediaElement.error?.code;
             // 视频编码/容器不支持（3=解码失败，4=源不支持）时不必再整段下载
             if (item.kind === 'video' && (code === 3 || code === 4)) {
@@ -754,6 +762,7 @@ export async function render(root) {
         state.kind = 'all';
         state.status = 'all';
         state.encrypted = 'all';
+        state.localVisible = 30;
         searchInput.value = '';
         statusFilter.value = 'all';
         encryptedFilter.value = 'all';
@@ -763,12 +772,29 @@ export async function render(root) {
       return;
     }
 
+    const visible = filtered.slice(0, state.localVisible);
+    const more = filtered.length > visible.length;
+    const loadMoreHtml = more
+      ? `<div id="localLoadMore" style="display:flex;align-items:center;justify-content:center;gap:8px;padding:20px 12px;color:var(--muted);font-size:12px;cursor:pointer">继续滚动加载更多</div>`
+      : '';
     if (state.view === 'list') {
-      listEl.innerHTML = `<div class="media-list">${filtered.map(mediaRow).join('')}</div>`;
+      listEl.innerHTML = `<div class="media-list">${visible.map(mediaRow).join('')}</div>${loadMoreHtml}`;
     } else {
-      listEl.innerHTML = `<div class="media-grid">${filtered.map(mediaCardHtml).join('')}</div>`;
+      listEl.innerHTML = `<div class="media-grid">${visible.map(mediaCardHtml).join('')}</div>${loadMoreHtml}`;
     }
-    hydratePosters(filtered);
+    hydratePosters(visible);
+    localObserver?.disconnect();
+    localObserver = null;
+    const sentinel = listEl.querySelector('#localLoadMore');
+    if (sentinel && 'IntersectionObserver' in window) {
+      localObserver = new IntersectionObserver((entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          state.localVisible += 30;
+          draw();
+        }
+      }, { rootMargin: '240px' });
+      localObserver.observe(sentinel);
+    }
   }
 
   function mediaCardHtml(media) {
@@ -875,9 +901,22 @@ export async function render(root) {
       loadCloud(true);
       return;
     }
+    if (event.target.closest('#localLoadMore')) {
+      state.localVisible += 30;
+      draw();
+      return;
+    }
     if (event.target.closest('#cloudLoadMoreRetry')) {
       state.cloudMoreError = null;
       loadMoreCloud();
+      return;
+    }
+    const cloudRetry = event.target.closest('[data-cloud-retry]');
+    if (cloudRetry) {
+      event.preventDefault();
+      event.stopPropagation();
+      toast('正在重新读取云端索引…', { type: 'info' });
+      loadCloud(true);
       return;
     }
     if (event.target.closest('#cloudLoadMore')) {
@@ -888,6 +927,7 @@ export async function render(root) {
     if (chip) {
       state.kind = chip.dataset.kind;
       state.cloudVisible = 10;
+      state.localVisible = 30;
       state.cloudMoreError = null;
       root.querySelectorAll('[data-kind]').forEach((item) => item.classList.toggle('active', item === chip));
       draw();
@@ -936,17 +976,20 @@ export async function render(root) {
   });
   statusFilter?.addEventListener('change', () => {
     state.status = statusFilter.value;
+    state.localVisible = 30;
     draw();
   });
   encryptedFilter?.addEventListener('change', () => {
     state.encrypted = encryptedFilter.value;
     state.cloudVisible = 10;
+    state.localVisible = 30;
     state.cloudMoreError = null;
     draw();
   });
   const searchHandler = debounce(() => {
     state.search = searchInput.value;
     state.cloudVisible = 10;
+    state.localVisible = 30;
     state.cloudMoreError = null;
     draw();
   }, 180);
@@ -982,6 +1025,7 @@ export async function render(root) {
 
   return () => {
     cloudObserver?.disconnect();
+    localObserver?.disconnect();
     root.removeEventListener('click', onListClick);
     root.removeEventListener('keydown', onKey);
     offMedia();

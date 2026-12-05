@@ -23,13 +23,35 @@ npm start
 PORT=8080 HOST=127.0.0.1 npm start
 ```
 
-运行测试：
+默认只监听 `127.0.0.1`。如果确实需要手机通过局域网访问 Web 端，可显式设置 `HOST=0.0.0.0`，但 `/api/*` 代理也会对局域网开放，请只在可信网络使用。
+
+运行语法检查与测试：
 
 ```bash
+npm run check
 npm test
 ```
 
-测试覆盖 XChaCha20-Poly1305 RFC 向量与篡改检测、PBKDF2 派生、manifest 校验、无损切片重建、加密分片解密、密钥文件口令保护与 seek 时间轴映射。
+版本号唯一来源是根目录 `version.json`：
+
+```json
+{
+  "version": "0.1.17",
+  "build": "2026-12-05 14:47"
+}
+```
+
+只修改这个文件即可。前端运行时直接 `fetch` `version.json`；Tauri 配置通过 `"version": "../version.json"` 读取。`npm start`、`npm run dev`、桌面/Android 构建和 `npm test` 会自动把 `package.json`、`Cargo.toml`、`Cargo.lock`、`package-lock.json` 以及 README / docs 中的 APK 文件名对齐，不需要手动执行同步。
+
+也可以一步修改 `version.json`：
+
+```bash
+npm run version:bump -- 0.1.18 "2026-12-05 15:00"
+```
+
+`npm test` 会校验 `version.json` 与所有派生位置一致。
+
+测试覆盖 XChaCha20-Poly1305 RFC 向量与篡改检测、PBKDF2 派生、manifest 校验、无损切片重建、加密分片解密、密钥文件口令保护、随机分片、一刻相册相册解析/分页与 seek 时间轴映射。
 
 ## Windows 桌面端（Tauri 预览版）
 
@@ -52,7 +74,7 @@ npm run desktop:build     # 生成便携版 exe（不打包安装器）
 移动端复用同一套 Web UI + Rust 原生能力，通过 Tauri 2 Mobile 打包：
 
 - **Android APK 已生成**：
-  `release/android/Zhenku-0.1.16-android.apk`
+  `release/android/Zhenku-0.1.17-android.apk`
 - release 构建，仅包含 `arm64-v8a`，适合大多数现代 Android 手机；使用 Android debug keystore 签名，仅用于测试。
 - 构建命令（Windows + Android SDK/NDK）：
 
@@ -77,6 +99,27 @@ npm run ios:build
 - 导出文件写入应用可访问的下载/文档目录；
 - 仍是 Tauri 原生壳 + 系统 WebView，不是 Kotlin/Swift 手写 UI；
 - FFmpegKit 运行时已接入，但把 FFmpeg 流拷贝/HLS 真正接入导入切片流水线仍需后续改造；系统相册权限、后台上传队列也尚未接入。
+
+## GitHub Actions
+
+`.github/workflows/build.yml` 包含：
+
+- **Syntax & Unit Tests**：`npm ci`、`npm run check`、`npm test`；
+- **Android APK**：安装 Java 17 / Rust / NDK / CMake，初始化 Tauri Android（如需要），构建 `aarch64` APK；
+- **Windows EXE**：`windows-latest` 上执行 `npm run desktop:build`，打包 `Zhenku-<version>-windows.exe` 和便携 zip；
+- **Publish Release**：推送 `v*` tag 或手动指定版本时，下载所有 artifact 并创建 GitHub Release。
+
+Android 正式签名可选配置以下 Repository Secrets；不配置时会上传 unsigned APK：
+
+- `ANDROID_KEYSTORE_BASE64`：release keystore 的 base64；
+- `ANDROID_KEYSTORE_PASSWORD`；
+- `ANDROID_KEY_ALIAS`；
+- `ANDROID_KEY_PASSWORD`。
+
+```bash
+# 生成 base64 后填入 GitHub Secret
+base64 -w0 zhenku-release.keystore > keystore.base64.txt
+```
 
 ## 已实现功能
 
@@ -128,7 +171,7 @@ npm run ios:build
 - 上传队列：并发控制（1–32 路）、失败重试、断点续传（已存在的分片跳过）、暂停 / 继续、删除媒体时自动取消任务。
 - 可选仅 Wi-Fi 上传；可配置默认后端。
 - 本机 / 模拟延迟开关，便于演示不同网络条件。
-- S3 / OSS、对象存储仍为 P2 预留类型。
+- 本机存储、真实 WebDAV、一刻相册 Cookie 模式（实验性）已支持；S3 / OSS 对象存储仍为 P2 预留类型。
 
 ### 播放与导出
 
@@ -155,6 +198,7 @@ npm run ios:build
 - 支持手动锁定、自动锁定（含页面隐藏超时）、会话内记住解锁状态。
 - 密钥指纹用于提示当前密钥是否匹配素材。
 - 加密 AAD 绑定 `mediaId` 与分片序号 / 缩略图，防止分片互换或跨素材拼接。
+- **云端凭据加密存储**：一刻相册 Cookie、WebDAV 密码 / 令牌使用浏览器生成的不可导出 AES-GCM 设备密钥加密后写入 IndexedDB；运行时在内存中解密。浏览器不支持 WebCrypto 时会回退明文并记录警告；清除应用数据会同时丢失设备密钥，需要重新填写云端凭据。
 
 ### 设置
 
@@ -163,7 +207,7 @@ npm run ios:build
 - 上传：并发数、自动上传、仅 Wi-Fi、模拟延迟、默认后端。
 - 缓存：容量上限、已用空间、清理缓存。
 - 安全：创建 / 修改口令、锁定、自动锁定、会话记忆、密钥导入导出。
-- 存储后端：添加 / 编辑 / 测试 / 删除一刻相册等后端。
+- 存储后端：添加 / 编辑 / 测试 / 删除一刻相册等后端，并显示每个后端的媒体数量、占用体积和加密媒体数。
 - 数据：导出媒体库索引、重建云端索引、清空媒体、恢复默认设置、彻底重置（含主密钥记录）。
 - 诊断：运行日志查看 / 筛选 / 导出 / 清空。
 - 关于：版本、能力说明与已知限制。
