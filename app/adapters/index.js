@@ -2,6 +2,11 @@ import { deleteBlob, getBlob, getBlobRecord, listBlobsByPrefix, putBlob } from '
 import { sleep } from '../utils.js';
 import { getSettings } from '../services/settings.js';
 import { WebdavAdapter } from './webdav.js';
+import { OneDriveAdapter } from './onedrive.js';
+import { GoogleDriveAdapter } from './google-drive.js';
+import { Pan123Adapter } from './pan123.js';
+import { AliyunDriveAdapter } from './aliyun-drive.js';
+import { BaiduDriveAdapter } from './baidu-drive.js';
 import { YikeCookieAdapter } from './yike-cookie.js';
 
 /**
@@ -149,6 +154,16 @@ export function createAdapter(backend) {
       return backend.config?.mode === 'cookie' ? new YikeCookieAdapter(backend) : new YikeAdapter(backend);
     case 'webdav':
       return new WebdavAdapter(backend);
+    case 'onedrive':
+      return new OneDriveAdapter(backend);
+    case 'google-drive':
+      return new GoogleDriveAdapter(backend);
+    case 'pan123':
+      return new Pan123Adapter(backend);
+    case 'aliyun-drive':
+      return new AliyunDriveAdapter(backend);
+    case 'baidu-drive':
+      return new BaiduDriveAdapter(backend);
     default:
       throw new Error(`未知的存储后端类型：${backend.type}`);
   }

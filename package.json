@@ -1,6 +1,6 @@
 {
   "name": "zhenku",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "private": true,
   "type": "module",
   "description": "帧库：跨端图片视频无损备份管理器（Web 客户端）",
@@ -10,7 +10,7 @@
     "dev": "node scripts/serve.mjs",
     "predev": "npm run version:sync",
     "pretest": "npm run version:sync",
-    "test": "node --test tests/core.test.mjs tests/segmenter.test.mjs tests/security.test.mjs tests/playback.test.mjs tests/md5.test.mjs tests/settings.test.mjs tests/yike-mapping.test.mjs tests/yike-resolve.test.mjs tests/yike-paging.test.mjs tests/version.test.mjs",
+    "test": "node --test tests/core.test.mjs tests/segmenter.test.mjs tests/security.test.mjs tests/playback.test.mjs tests/md5.test.mjs tests/settings.test.mjs tests/yike-mapping.test.mjs tests/yike-resolve.test.mjs tests/yike-paging.test.mjs tests/version.test.mjs tests/backend-presets.test.mjs tests/onedrive.test.mjs tests/google-drive.test.mjs tests/pan123.test.mjs tests/aliyun-drive.test.mjs tests/baidu-drive.test.mjs",
     "check": "node scripts/check-syntax.mjs",
     "version:sync": "node scripts/sync-version.mjs",
     "version:bump": "node scripts/bump-version.mjs",
