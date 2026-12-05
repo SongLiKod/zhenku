@@ -19,7 +19,7 @@ import { parseRoute, navigate, refreshRoute } from './ui/router.js';
 import { icon, BRAND_MARK } from './ui/icons.js';
 import { toast } from './ui/components.js';
 import { openUnlockDialog } from './ui/key-dialogs.js';
-import { APP_VERSION } from './version.js';
+import { APP_VERSION, loadVersionInfo } from './version.js';
 import { formatBytes, debounce, escapeHtml } from './utils.js';
 
 import * as libraryPage from './ui/pages/library.js';
@@ -345,6 +345,7 @@ function bindGlobalEvents() {
 
 async function boot() {
   try {
+    await loadVersionInfo();
     await loadSettings();
     await loadBackends();
     await initSecurity();

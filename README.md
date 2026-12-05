@@ -32,11 +32,24 @@ npm run check
 npm test
 ```
 
-版本发布可统一更新所有版本文件：
+版本号唯一来源是根目录 `version.json`：
+
+```json
+{
+  "version": "0.1.17",
+  "build": "2026-12-05 14:47"
+}
+```
+
+只修改这个文件即可。前端运行时直接 `fetch` `version.json`；Tauri 配置通过 `"version": "../version.json"` 读取。`npm start`、`npm run dev`、桌面/Android 构建和 `npm test` 会自动把 `package.json`、`Cargo.toml`、`Cargo.lock`、`package-lock.json` 以及 README / docs 中的 APK 文件名对齐，不需要手动执行同步。
+
+也可以一步修改 `version.json`：
 
 ```bash
-npm run version:bump -- 0.1.17 "2026-12-05 14:47"
+npm run version:bump -- 0.1.18 "2026-12-05 15:00"
 ```
+
+`npm test` 会校验 `version.json` 与所有派生位置一致。
 
 测试覆盖 XChaCha20-Poly1305 RFC 向量与篡改检测、PBKDF2 派生、manifest 校验、无损切片重建、加密分片解密、密钥文件口令保护、随机分片、一刻相册相册解析/分页与 seek 时间轴映射。
 
@@ -86,6 +99,27 @@ npm run ios:build
 - 导出文件写入应用可访问的下载/文档目录；
 - 仍是 Tauri 原生壳 + 系统 WebView，不是 Kotlin/Swift 手写 UI；
 - FFmpegKit 运行时已接入，但把 FFmpeg 流拷贝/HLS 真正接入导入切片流水线仍需后续改造；系统相册权限、后台上传队列也尚未接入。
+
+## GitHub Actions
+
+`.github/workflows/build.yml` 包含：
+
+- **Syntax & Unit Tests**：`npm ci`、`npm run check`、`npm test`；
+- **Android APK**：安装 Java 17 / Rust / NDK / CMake，初始化 Tauri Android（如需要），构建 `aarch64` APK；
+- **Windows EXE**：`windows-latest` 上执行 `npm run desktop:build`，打包 `Zhenku-<version>-windows.exe` 和便携 zip；
+- **Publish Release**：推送 `v*` tag 或手动指定版本时，下载所有 artifact 并创建 GitHub Release。
+
+Android 正式签名可选配置以下 Repository Secrets；不配置时会上传 unsigned APK：
+
+- `ANDROID_KEYSTORE_BASE64`：release keystore 的 base64；
+- `ANDROID_KEYSTORE_PASSWORD`；
+- `ANDROID_KEY_ALIAS`；
+- `ANDROID_KEY_PASSWORD`。
+
+```bash
+# 生成 base64 后填入 GitHub Secret
+base64 -w0 zhenku-release.keystore > keystore.base64.txt
+```
 
 ## 已实现功能
 
