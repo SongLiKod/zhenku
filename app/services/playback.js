@@ -52,7 +52,9 @@ async function readSegmentBlob(media, segment, scope) {
     if (cached) return cached;
   }
 
-  const adapter = createAdapter(getBackend(scope));
+  const backend = getBackend(scope);
+  if (!backend) throw new Error(`存储后端 ${scope} 已删除`);
+  const adapter = createAdapter(backend);
   const key = segmentKey(scope, media.id, index);
   const meta = {
     fileName: media.fileName,
@@ -63,7 +65,8 @@ async function readSegmentBlob(media, segment, scope) {
     remoteAlbumTitle: media.manifest?.remoteAlbum?.title || null,
     expectedSize: Number(segment.sizeBytes) || null,
     sha256: segment.sha256 || null,
-    encrypted: Boolean(media.encrypted)
+    encrypted: Boolean(media.encrypted),
+    skipList: Boolean(media.manifest?.remoteAlbum?.id)
   };
   // 分片拉取失败时自动重试；后端地址失效时退回本机 IndexedDB 副本。
   const blob = await withRetry(async () => {

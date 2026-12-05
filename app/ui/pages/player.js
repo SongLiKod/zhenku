@@ -1,7 +1,7 @@
 import { on } from '../../bus.js';
 import { getMedia } from '../../services/media.js';
 import { assembleMedia, exportMedia, segmentIndexForTime, playbackScopes } from '../../services/playback.js';
-import { getCloudStreamUrl } from '../../services/cloud.js';
+import { getCloudStreamUrl, clearCloudStreamUrl } from '../../services/cloud.js';
 import { getBlob, segmentKey } from '../../db.js';
 import { getBackend } from '../../services/backends.js';
 import { securityState } from '../../services/security.js';
@@ -119,7 +119,7 @@ export async function render(root, params) {
     return;
   }
 
-  const backend = getBackend(media.backendId);
+  const backend = getBackend(media.backendId) || { name: '未知后端' };
   const locked = media.encrypted && !securityState().unlocked;
   const segments = media.manifest?.segments || [];
   const isImage = media.kind === 'image';
@@ -234,7 +234,7 @@ export async function render(root, params) {
     if (timeText) timeText.textContent = `${formatDuration(time)} / ${formatDuration(playerEl?.duration && Number.isFinite(playerEl.duration) ? playerEl.duration : media.durationSec)}`;
   }
 
-  function mountMedia(src, { streaming = false, size = 0 } = {}) {
+  function mountMedia(src, { streaming = false, size = 0, onError = null } = {}) {
     if (disposed) return;
     const stage = root.querySelector('#playerStage');
     if (!stage) return;
@@ -263,7 +263,14 @@ export async function render(root, params) {
     playerEl.preload = 'auto';
     playerEl.src = src;
     if (!isAudio) playerEl.style.background = '#000';
+    let errorHandled = false;
     playerEl.addEventListener('error', () => {
+      if (errorHandled) return;
+      errorHandled = true;
+      if (onError) {
+        onError();
+        return;
+      }
       const code = playerEl.error?.code || '未知';
       toast(`浏览器无法解码该媒体（错误 ${code}）。可能是 H.265/HEVC、AVI/MKV 等当前播放器不支持的编码或容器，请导出后用系统播放器打开。`, {
         type: 'err',
@@ -319,22 +326,26 @@ export async function render(root, params) {
     mountMedia(blobUrl, { ...options, size: blob.size });
   }
 
-  function mountStream(url) {
-    mountMedia(url, { streaming: true });
+  function mountStream(url, options = {}) {
+    mountMedia(url, { ...options, streaming: true });
   }
 
-  async function load() {
+  async function load(forceAssemble = false) {
     const startedAt = performance.now();
     try {
       // 未加密视频/音频优先边加载边播放：
-      // 1) 有云端副本时使用虚拟 Range 流；2) 本地分片用 Blob 句柄组合，按需读取。
-      if (!media.encrypted && !isImage) {
+      // 1) 有本地分片时用 Blob 句柄组合；2) 有云端副本时使用虚拟 Range 流。
+      // 流式播放失败时自动回退到 assembleMedia 完整重组一次。
+      if (!forceAssemble && !media.encrypted && !isImage) {
         setProgress(5, '正在准备本地流式播放…');
         const localBlob = await buildLocalStreamBlob(media);
         if (disposed) return;
         if (localBlob) {
           setProgress(100, '本地分片按需读取');
-          mountPlayer(localBlob, { streaming: true });
+          mountPlayer(localBlob, {
+            streaming: true,
+            onError: () => load(true)
+          });
           await log('info', 'playback', `开始本地流式播放：${media.fileName}`, {
             mediaId: media.id,
             mode: media.mode,
@@ -351,7 +362,12 @@ export async function render(root, params) {
         if (disposed) return;
         if (streamUrl) {
           setProgress(100, '已连接流式播放');
-          mountStream(streamUrl);
+          mountStream(streamUrl, {
+            onError: () => {
+              clearCloudStreamUrl(media);
+              load(true);
+            }
+          });
           await log('info', 'playback', `开始流式播放：${media.fileName}`, {
             mediaId: media.id,
             mode: media.mode,

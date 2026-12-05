@@ -599,7 +599,7 @@ export class WebdavAdapter {
     let rootError = null;
     try {
       const cached = (await kvGet(`webdav-root:${this.id}`, null)) || null;
-      const fresh = cached && Date.now() - Number(cached.time || 0) < 5 * 60 * 1000;
+      const fresh = cached && Date.now() - Number(cached.time || 0) < 15 * 60 * 1000;
       if (fresh && Array.isArray(cached.entries)) {
         rootEntries = cached.entries;
       } else {
@@ -618,7 +618,7 @@ export class WebdavAdapter {
       const dirs = rootEntries
         .filter((entry) => entry.isDir && String(entry.url || '').replace(/\/+$/, '') !== rootUrl)
         .filter((entry) => !seenDirs.has(entry.name))
-        .slice(0, 120);
+        .slice(0, 60);
 
       for (const dir of dirs) {
         try {
@@ -674,7 +674,7 @@ export class WebdavAdapter {
     let rootEntries = null;
     try {
       const cached = (await kvGet(`webdav-root:${this.id}`, null)) || null;
-      const fresh = cached && Date.now() - Number(cached.time || 0) < 5 * 60 * 1000;
+      const fresh = cached && Date.now() - Number(cached.time || 0) < 15 * 60 * 1000;
       if (fresh && Array.isArray(cached.entries)) {
         rootEntries = cached.entries;
       } else {

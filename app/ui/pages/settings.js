@@ -6,7 +6,8 @@ import {
   addBackend,
   updateBackend,
   removeBackend,
-  backendTypeLabel
+  backendTypeLabel,
+  backendIdsOf
 } from '../../services/backends.js';
 import { securityState, lock, exportKeyDocument, syncSessionStorage } from '../../services/security.js';
 import { createAdapter } from '../../adapters/index.js';
@@ -294,7 +295,7 @@ export async function render(root, params = {}) {
               checked: settings.simulateLatency,
               iconName: 'zap'
             })}
-            <div class="hint-box" style="margin-top:12px">${icon('info', 16)}<div>一期适配器：本机存储（完整可用）与一刻相册（演示）。S3 / WebDAV 为 P2 预留，接入时只需实现统一适配器接口。</div></div>
+            <div class="hint-box" style="margin-top:12px">${icon('info', 16)}<div>已支持：本机存储、真实 WebDAV、一刻相册 Cookie 模式（实验性）。S3 / OSS 仍为 P2 预留，接入时只需实现统一适配器接口。</div></div>
           </div></div>
         </section>
 
@@ -447,7 +448,7 @@ export async function render(root, params = {}) {
 
         <section class="settings-section" id="about">
           <div class="section-title">${icon('info')}关于帧库</div>
-          <div class="section-desc">跨端图片视频无损备份管理器 · Web 客户端演示</div>
+          <div class="section-desc">跨端图片视频无损备份管理器 · Web / Windows / Android</div>
           <div class="card"><div class="card-body">
             <div class="about-grid">
               <div class="about-item"><b>版本</b><span>${APP_VERSION} · ${isDesktop() ? '原生客户端' : 'Web Client'} · ${APP_BUILD}</span></div>
@@ -645,11 +646,21 @@ export async function render(root, params = {}) {
     const list = await loadBackends();
     const container = root.querySelector('#backendList');
     if (!container) return;
-    const counts = new Map();
+    const usage = new Map();
     const allMedia = await listMedia();
-    for (const media of allMedia) counts.set(media.backendId, (counts.get(media.backendId) || 0) + 1);
+    for (const media of allMedia) {
+      for (const backendId of backendIdsOf(media)) {
+        const entry = usage.get(backendId) || { count: 0, sizeBytes: 0, encrypted: 0 };
+        entry.count++;
+        entry.sizeBytes += Number(media.sizeBytes) || 0;
+        if (media.encrypted) entry.encrypted++;
+        usage.set(backendId, entry);
+      }
+    }
 
-    container.innerHTML = list.map((backend) => `
+    container.innerHTML = list.map((backend) => {
+      const used = usage.get(backend.id) || { count: 0, sizeBytes: 0, encrypted: 0 };
+      return `
       <div class="backend-card ${backend.id === settings.defaultBackendId ? 'active' : ''}" data-backend="${backend.id}">
         <div class="backend-logo ${backend.type}">${backend.type === 'yike' ? '一' : backend.type === 'local' ? '本' : backend.type === 'webdav' ? 'W' : escapeHtml(backend.type.slice(0, 1).toUpperCase())}</div>
         <div class="backend-main">
@@ -657,9 +668,10 @@ export async function render(root, params = {}) {
             ${escapeHtml(backend.name)}
             ${backend.id === settings.defaultBackendId ? '<span class="badge accent">默认</span>' : ''}
             <span class="badge outline">${escapeHtml(backendTypeLabel(backend.type))}</span>
+            ${backend.config?.__decryptFailed ? '<span class="badge warn">凭据需重填</span>' : ''}
           </div>
           <div class="backend-meta">
-            ${counts.get(backend.id) || 0} 条媒体 · ${backend.type === 'yike'
+            ${used.count} 条媒体 · ${formatBytes(used.sizeBytes)}${used.encrypted ? ` · ${used.encrypted} 条加密` : ''} · ${backend.type === 'yike'
               ? (backend.config?.mode === 'cookie'
                 ? 'Cookie 真实模式（实验性）'
                 : backend.config?.token ? '演示令牌已填' : '未填演示令牌')
@@ -675,7 +687,8 @@ export async function render(root, params = {}) {
           ${backend.id !== 'local' ? `<button class="btn sm ghost" data-action="remove">${icon('trash', 13)}</button>` : ''}
         </div>
       </div>
-    `).join('');
+    `;
+    }).join('');
   }
 
   root.querySelector('#backendList')?.addEventListener('click', async (event) => {

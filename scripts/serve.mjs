@@ -9,7 +9,7 @@ import { isIP } from 'node:net';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const port = Number(process.env.PORT || 4173);
-const host = process.env.HOST || '0.0.0.0';
+const host = process.env.HOST || '127.0.0.1';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -374,5 +374,8 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, host, () => {
   console.log(`帧库已启动： http://localhost:${port}`);
+  if (host === '0.0.0.0' || host === '::') {
+    console.warn('警告：HOST 绑定到所有网卡，局域网内其他设备可以访问 /api/* 代理；请只在可信网络使用。');
+  }
   console.log('按 Ctrl+C 停止服务');
 });

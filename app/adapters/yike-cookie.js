@@ -800,6 +800,7 @@ export class YikeCookieAdapter {
       ...['mp4', 'gif', 'jpg', 'jpeg', 'png', 'webp', 'mov', 'm4a', 'mp3', 'aac'].map((ext) => remotePath(key, ext))
     ]);
     // key = <backendId>::<mediaId>::<role>；后端 ID 重新生成后，回退为按 mediaId + 角色匹配。
+    if (meta?.skipList) return null;
     const pattern = mediaId ? mediaFilePattern(mediaId, keyRole) : null;
     const items = await this.listPages(20);
     const matches = items.filter(
@@ -1529,7 +1530,8 @@ export class YikeCookieAdapter {
             remoteAlbumTitle: media.manifest?.remoteAlbum?.title || null,
             expectedSize,
             sha256: segment.sha256 || null,
-            encrypted: Boolean(media.encrypted)
+            encrypted: Boolean(media.encrypted),
+            skipList: Boolean(media.manifest?.remoteAlbum?.id)
           });
         } catch {
           entry = null;

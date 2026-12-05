@@ -106,7 +106,9 @@ export async function deleteMedia(id) {
   const backendIds = backendIdsOf(media);
   for (const backendId of backendIds) {
     try {
-      const adapter = createAdapter(getBackend(backendId));
+      const backend = getBackend(backendId);
+      if (!backend) continue;
+      const adapter = createAdapter(backend);
       await adapter.removePrefix(mediaPrefix(backendId, id), media).catch(() => 0);
     } catch {
       /* 单个后端删除失败不影响其它后端和本地清理 */
@@ -152,7 +154,9 @@ export async function getPosterUrl(media) {
     if (blob) break;
     if (scope !== 'staging') {
       try {
-        const adapter = createAdapter(getBackend(scope));
+        const backend = getBackend(scope);
+        if (!backend) continue;
+        const adapter = createAdapter(backend);
         // 云端索引已经带回封面 fsid；直接按 fsid 下载，避免后端 ID 变化后找不到文件。
         const posterFsid = media.manifest?.poster?.remote?.fsid || media.manifest?.poster?.fsid;
         if (media.cloud && posterFsid && typeof adapter.downloadByFsid === 'function') {
@@ -244,7 +248,7 @@ export async function rebuildIndexFromCloud() {
         skipped++;
         continue;
       }
-      const backend = getBackend(scope);
+      const backend = getBackend(scope) || { id: scope, type: 'unknown', name: scope };
       const source = manifest.source || {};
       const media = {
         id: manifest.mediaId,

@@ -92,7 +92,7 @@ export async function render(root, params) {
   const backendText = backendIds
     .map((id) => {
       const entry = getBackend(id);
-      return `${entry.name} · ${entry.type}`;
+      return entry ? `${entry.name} · ${entry.type}` : `${id}（已删除）`;
     })
     .join(' + ');
   const security = securityState();
