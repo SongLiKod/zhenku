@@ -7,6 +7,7 @@
 > PRD 功能逐项对照：`docs/需求实现对照.md`
 > 一刻相册接入方式分析：`docs/一刻相册接入分析.md`
 > 移动端构建说明：`docs/移动端构建.md`
+> 后端存储与 WebDAV 预设：`docs/后端存储.md`
 
 ## 快速开始
 
@@ -36,7 +37,7 @@ npm test
 
 ```json
 {
-  "version": "0.1.17",
+  "version": "0.1.18",
   "build": "2026-12-05 14:47"
 }
 ```
@@ -74,7 +75,7 @@ npm run desktop:build     # 生成便携版 exe（不打包安装器）
 移动端复用同一套 Web UI + Rust 原生能力，通过 Tauri 2 Mobile 打包：
 
 - **Android APK 已生成**：
-  `release/android/Zhenku-0.1.17-android.apk`
+  `release/android/Zhenku-0.1.18-android.apk`
 - release 构建，仅包含 `arm64-v8a`，适合大多数现代 Android 手机；使用 Android debug keystore 签名，仅用于测试。
 - 构建命令（Windows + Android SDK/NDK）：
 
@@ -163,15 +164,15 @@ base64 -w0 zhenku-release.keystore > keystore.base64.txt
 
 ### 上传与存储
 
-- 统一存储适配器：`local`（IndexedDB）、`webdav`（真实 WebDAV）、`yike`（一刻相册演示 / 非官方 Cookie 真实模式）。
-- **WebDAV 真实存储**：可配置服务器地址、用户名、密码；支持连接测试、上传、下载、HEAD、删除。桌面端通过 Rust 原生网络层访问，绕过浏览器 CORS；Web 端通过 `scripts/serve.mjs` 内置的 `/api/webdav-proxy` 同源代理转发，不再受 CORS 限制。坚果云请填写 `https://dav.jianguoyun.com/dav/`；旧配置中的 `/zhenku` 等路径会自动纠正。
+- 统一存储适配器：`local`（IndexedDB）、`webdav`（真实 WebDAV）、`onedrive`（Microsoft Graph + 设备代码授权，实验性）、`google-drive`（Drive API + OAuth，实验性）、`pan123`（123 云盘开放平台，实验性）、`aliyun-drive`（阿里云盘开放平台，实验性）、`baidu-drive`（百度网盘开放平台，实验性）、`yike`（一刻相册演示 / 非官方 Cookie 真实模式）。
+- **WebDAV 真实存储**：可配置服务器地址、用户名、密码；支持连接测试、上传、下载、HEAD、删除。桌面端通过 Rust 原生网络层访问，绕过浏览器 CORS；Web 端通过 `scripts/serve.mjs` 内置的 `/api/webdav-proxy` 同源代理转发，不再受 CORS 限制。设置页内置坚果云、Nextcloud、群晖、Seafile、Cloudreve、AList/OpenList、rclone、Koofr、pCloud、Yandex Disk、InfiniCLOUD 等预设；坚果云请填写 `https://dav.jianguoyun.com/dav/`，旧配置中的 `/zhenku` 等路径会自动纠正。
 - **按媒体独立目录 + 自定义名称**：导入页每个文件都有“目录名”输入框；留空时默认使用原文件名（不含扩展名）作为目录/相册名，自定义时使用输入的名称。WebDAV 会创建该子目录并放入 `seg_0000.bin`、`manifest.json`、`poster.jpg`；一刻相册会创建同名相册。WebDAV 的上传根目录由配置的 WebDAV 地址决定。
 - **一刻相册 Cookie 模式（实验性、非官方）**：使用你自己登录 photo.baidu.com 后的 Cookie 调用其网页端私有接口，真实上传到一刻相册。每个媒体会创建一个同名相册，作为该文件所有分片的独立目录；桌面端走原生网络，Web / 手机浏览器通过同源 API 代理（`scripts/serve.mjs` 已内置 `/api/yike-proxy`）。接口可能失效，且存在平台服务条款与账号风控风险。官方接入仍需百度网盘开放平台合作凭据。一刻相册不接受 `.webm` 等扩展名时会自动改用 `.mp4` / `.jpg` 重试（分片字节不变，索引仍记录真实 MIME），避免 `errno=50100/-7`。
 - **多后端镜像上传**：导入页的存储后端支持多选；选中多个时，同一份分片 / 封面 / 索引会分别上传到每个后端。媒体记录保存 `backendIds`，播放和删除会自动遍历所有后端；某个后端失败会标记失败并可从断点继续。
 - 上传队列：并发控制（1–32 路）、失败重试、断点续传（已存在的分片跳过）、暂停 / 继续、删除媒体时自动取消任务。
 - 可选仅 Wi-Fi 上传；可配置默认后端。
 - 本机 / 模拟延迟开关，便于演示不同网络条件。
-- 本机存储、真实 WebDAV、一刻相册 Cookie 模式（实验性）已支持；S3 / OSS 对象存储仍为 P2 预留类型。
+- 本机存储、真实 WebDAV（含 AList/OpenList、rclone、Nextcloud、群晖等预设）、OneDrive（设备代码授权、实验性）、Google Drive（OAuth 授权码、实验性）、123 云盘（开放平台、实验性）、阿里云盘（开放平台 OAuth、实验性）、百度网盘（开放平台 OAuth、实验性）、一刻相册 Cookie 模式（实验性）已支持；S3 / OSS 对象存储仍为 P2 预留类型。夸克、天翼、蓝奏等无公开稳定 API 的平台可以经 AList/OpenList 或 rclone 作为 WebDAV 后端接入，详见 `docs/后端存储.md`。
 
 ### 播放与导出
 
@@ -207,7 +208,7 @@ base64 -w0 zhenku-release.keystore > keystore.base64.txt
 - 上传：并发数、自动上传、仅 Wi-Fi、模拟延迟、默认后端。
 - 缓存：容量上限、已用空间、清理缓存。
 - 安全：创建 / 修改口令、锁定、自动锁定、会话记忆、密钥导入导出。
-- 存储后端：添加 / 编辑 / 测试 / 删除一刻相册等后端，并显示每个后端的媒体数量、占用体积和加密媒体数。
+- 存储后端：添加 / 编辑 / 测试 / 删除一刻相册、WebDAV、OneDrive、Google Drive、123 云盘、阿里云盘、百度网盘等后端，并显示每个后端的媒体数量、占用体积和加密媒体数；WebDAV 支持坚果云、Nextcloud、群晖、Seafile、Cloudreve、AList/OpenList、rclone 等预设。
 - 数据：导出媒体库索引、重建云端索引、清空媒体、恢复默认设置、彻底重置（含主密钥记录）。
 - 诊断：运行日志查看 / 筛选 / 导出 / 清空。
 - 关于：版本、能力说明与已知限制。
@@ -241,7 +242,7 @@ tests/                     Node 测试
 1. 首次进入先在**设置 → 安全**创建加密口令（可选，但推荐）。
 2. 在**导入**页选择文件，确认分片模式、加密与目标后端。
 3. 切片完成后可立即播放；开启自动上传时会进入上传队列。
-4. 如需真实存储，在**设置 → 存储后端 → 添加 WebDAV** 填写服务器地址、用户名和密码；也可以在 Windows 桌面端为一刻相册选择“Cookie 真实模式”（非官方、实验性）。
+4. 如需真实存储，在**设置 → 存储后端 → 添加 WebDAV** 选择服务预设（坚果云、Nextcloud、群晖、AList/OpenList、rclone 等）并填写账号；也可以在 Windows 桌面端为一刻相册选择“Cookie 真实模式”（非官方、实验性）。
 5. 换设备或清理浏览器数据前，先导出加密密钥与媒体库索引。
 
 ## Web 端限制

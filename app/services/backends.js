@@ -2,7 +2,17 @@ import { kvGet, kvSet } from '../db.js';
 import { emit } from '../bus.js';
 import { decryptSecret, encryptSecret, isSecretEncrypted } from './secure-config.js';
 
-const SECRET_FIELDS = ['cookie', 'password', 'token', 'bdstoken'];
+const SECRET_FIELDS = [
+  'cookie',
+  'password',
+  'token',
+  'bdstoken',
+  'refreshToken',
+  'accessToken',
+  'clientSecret',
+  'secretAccessKey',
+  'sessionToken'
+];
 
 function hasPlaintextSecrets(list) {
   return list.some((backend) => SECRET_FIELDS.some((field) => {
@@ -44,6 +54,11 @@ export const BACKEND_TYPES = {
   local: { label: '本机目录', short: '本机', description: '浏览器 IndexedDB 沙盒目录，离线可用、换设备不可访问', beta: false },
   yike: { label: '一刻相册', short: '一刻', description: '演示模式或非官方 Cookie 真实模式（实验性），Cookie 模式需桌面端', beta: true },
   s3: { label: 'S3 / OSS', short: 'S3', description: '预留适配器，P2 阶段接入', beta: true },
+  onedrive: { label: 'OneDrive', short: 'OneDrive', description: 'Microsoft Graph + 设备代码授权，需要自备 Azure 应用 client_id', beta: true },
+  'google-drive': { label: 'Google Drive', short: 'Drive', description: 'Drive API + OAuth，需要自备 Google OAuth client_id / client_secret', beta: true },
+  pan123: { label: '123 云盘', short: '123', description: '123 云盘开放平台 API，需要 clientID / clientSecret', beta: true },
+  'aliyun-drive': { label: '阿里云盘', short: '阿里', description: '阿里云盘开放平台 OAuth，需要 client_id / client_secret', beta: true },
+  'baidu-drive': { label: '百度网盘', short: '百度', description: '百度网盘开放平台 OAuth，需要 API Key / Secret Key 与应用目录', beta: true },
   webdav: { label: 'WebDAV', short: 'DAV', description: '真实 WebDAV 存储：支持 NAS、坚果云、Nextcloud 等标准服务', beta: false }
 };
 
