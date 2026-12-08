@@ -9,8 +9,9 @@ import {
 } from '../db.js';
 import { emit } from '../bus.js';
 import { generatePoster, probeFile } from './metadata.js';
-import { buildManifest, segmentFileName, validateManifest } from './manifest.js';
+import { buildManifest, randomMediaName, randomSegmentName, validateManifest } from './manifest.js';
 import { createSegments } from './segmenter.js';
+import { sealPrivateMetadata } from './private-meta.js';
 import {
   manifestCipherInfo,
   requireMasterKey,
@@ -210,7 +211,7 @@ export async function sliceAndStore(file, options = {}) {
   };
 
   const onSegment = async (message) => {
-    const fileName = segmentFileName(message.index, mode);
+    const fileName = randomSegmentName(mode);
     const blob = message.encrypted
       ? new Blob([message.ciphertext], { type: 'application/octet-stream' })
       : new Blob([message.plain], { type: file.type || 'application/octet-stream' });
@@ -221,6 +222,7 @@ export async function sliceAndStore(file, options = {}) {
     segments.push({
       index: message.index,
       fileName,
+      remoteName: fileName,
       startSec: message.startSec,
       endSec: message.endSec,
       sizeBytes: message.sizeBytes,
@@ -295,13 +297,21 @@ export async function sliceAndStore(file, options = {}) {
       }
     }
 
+    const originalFileName = meta.fileName;
+    const publicFileName = encrypted ? randomMediaName() : originalFileName;
+    const privateMeta = encrypted
+      ? sealPrivateMetadata(key, mediaId, { fileName: originalFileName })
+      : null;
+    const actualSizes = segments.map((segment) => segment.sizeBytes);
+    const actualDurations = segments.map((segment) => Number((segment.endSec - segment.startSec).toFixed(3)));
     const manifest = buildManifest({
       mediaId,
       mode,
       encrypted,
       cipher,
+      privateMeta,
       source: {
-        fileName: meta.fileName,
+        fileName: publicFileName,
         mime: meta.mime,
         kind: meta.kind,
         container: meta.container,
@@ -324,8 +334,15 @@ export async function sliceAndStore(file, options = {}) {
         segmentSizeBytes: Math.max(1, Math.round(file.size / segments.length)),
         configuredSegmentSizeBytes: configuredMaxBytes,
         segmentSizeRangeBytes: { minBytes: configuredMinBytes, maxBytes: configuredMaxBytes },
+        actualSegmentSizeRangeBytes: {
+          minBytes: Math.min(...actualSizes),
+          maxBytes: Math.max(...actualSizes)
+        },
         hlsDurationSec: mode === 'hls' ? maxHlsDuration : null,
         hlsDurationRangeSec: mode === 'hls' ? durationRangeSec : null,
+        actualHlsDurationRangeSec: mode === 'hls'
+          ? { min: Math.min(...actualDurations), max: Math.max(...actualDurations) }
+          : null,
         randomized
       },
       backend: {

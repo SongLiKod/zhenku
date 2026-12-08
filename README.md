@@ -37,7 +37,7 @@ npm test
 
 ```json
 {
-  "version": "0.1.18",
+  "version": "0.1.20",
   "build": "2026-12-05 14:47"
 }
 ```
@@ -47,7 +47,7 @@ npm test
 也可以一步修改 `version.json`：
 
 ```bash
-npm run version:bump -- 0.1.18 "2026-12-05 15:00"
+npm run version:bump -- 0.1.20 "2026-12-08 22:03"
 ```
 
 `npm test` 会校验 `version.json` 与所有派生位置一致。
@@ -75,7 +75,7 @@ npm run desktop:build     # 生成便携版 exe（不打包安装器）
 移动端复用同一套 Web UI + Rust 原生能力，通过 Tauri 2 Mobile 打包：
 
 - **Android APK 已生成**：
-  `release/android/Zhenku-0.1.18-android.apk`
+  `release/android/Zhenku-0.1.20-android.apk`
 - release 构建，仅包含 `arm64-v8a`，适合大多数现代 Android 手机；使用 Android debug keystore 签名，仅用于测试。
 - 构建命令（Windows + Android SDK/NDK）：
 
@@ -200,11 +200,13 @@ base64 -w0 zhenku-release.keystore > keystore.base64.txt
 - 密钥指纹用于提示当前密钥是否匹配素材。
 - 加密 AAD 绑定 `mediaId` 与分片序号 / 缩略图，防止分片互换或跨素材拼接。
 - **云端凭据加密存储**：一刻相册 Cookie、WebDAV 密码 / 令牌使用浏览器生成的不可导出 AES-GCM 设备密钥加密后写入 IndexedDB；运行时在内存中解密。浏览器不支持 WebCrypto 时会回退明文并记录警告；清除应用数据会同时丢失设备密钥，需要重新填写云端凭据。
+- **加密素材名称与封面保护**：加密素材上传的 manifest 不写源文件名明文，源文件名使用主密钥加密后放在 `privateMeta`；锁定状态下媒体库、详情页、播放器只显示 `enc_<随机标识>.bin`，封面显示锁定占位，索引 JSON 也会脱敏。输入密码解锁后才还原源文件名和原封面。
+- **随机分片文件名**：新导入的素材为每个分片生成随机十六进制文件名，并记录在 manifest 的 `remoteName`；WebDAV / OneDrive / Google Drive / 123 云盘 / 阿里云盘 / 百度网盘会按该名称上传，不再使用固定的 `seg_0000.bin` 序列。
 
 ### 设置
 
 - 外观：深色 / 浅色 / 跟随系统，四套主题色。
-- 切片：默认模式、默认加密、分片大小范围、HLS 时长范围。
+- 切片：默认模式、默认加密、分片大小范围、HLS 时长范围；模式 B 优先按时长范围随机切分，大小范围作为上传上限约束，实际范围会记录在 manifest 中。
 - 上传：并发数、自动上传、仅 Wi-Fi、模拟延迟、默认后端。
 - 缓存：容量上限、已用空间、清理缓存。
 - 安全：创建 / 修改口令、锁定、自动锁定、会话记忆、密钥导入导出。

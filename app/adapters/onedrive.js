@@ -35,7 +35,8 @@ export function parseOneDriveKey(key) {
   };
 }
 
-export function oneDriveFileName(key) {
+export function oneDriveFileName(key, meta = null) {
+  if (meta?.remoteName) return meta.remoteName;
   const { kind, index } = parseOneDriveKey(key);
   if (kind === 'manifest') return 'manifest.json';
   if (kind === 'poster') return 'poster.jpg';
@@ -282,7 +283,7 @@ export class OneDriveAdapter {
     const { mediaId, kind } = parseOneDriveKey(key);
     const folder = this.mediaPath(mediaId);
     await this.ensureFolder(folder);
-    const path = `${folder}/${oneDriveFileName(key)}`;
+    const path = `${folder}/${oneDriveFileName(key, meta)}`;
     const response = await this.request('PUT', oneDriveContentUrl(path), {
       headers: { 'content-type': blob.type || 'application/octet-stream' },
       body: blob
@@ -297,7 +298,7 @@ export class OneDriveAdapter {
 
   async download(key, meta = null) {
     const { mediaId } = parseOneDriveKey(key);
-    const path = `${this.mediaPath(mediaId)}/${oneDriveFileName(key)}`;
+    const path = `${this.mediaPath(mediaId)}/${oneDriveFileName(key, meta)}`;
     const response = await this.request('GET', oneDriveContentUrl(path));
     if (response.status === 404) throw new Error(`OneDrive 文件不存在：${key}`);
     if (response.status !== 200 && response.status !== 206) {
@@ -310,7 +311,7 @@ export class OneDriveAdapter {
 
   async stat(key, meta = null) {
     const { mediaId } = parseOneDriveKey(key);
-    const path = `${this.mediaPath(mediaId)}/${oneDriveFileName(key)}`;
+    const path = `${this.mediaPath(mediaId)}/${oneDriveFileName(key, meta)}`;
     const response = await this.request('GET', oneDriveItemUrl(path));
     if (response.status === 404) return null;
     if (response.status !== 200) throw new Error(`OneDrive 查询失败：HTTP ${response.status}`);
@@ -513,7 +514,8 @@ export class OneDriveAdapter {
     const specs = [];
     let offset = 0;
     for (const segment of segments) {
-      const fileName = oneDriveFileName(`${this.id}::${media.id}::seg::${segment.index}`);
+      const fileName = segment.remoteName
+        || oneDriveFileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
       specs.push({ start, end, url: oneDriveContentUrl(`${folder}/${fileName}`), headers });

@@ -151,6 +151,30 @@ test('randomized HLS duration stays near the configured seconds range', async ()
   assert.equal(segments.reduce((sum, segment) => sum + segment.sizeBytes, 0), size);
 });
 
+test('HLS duration range wins when size lower bound would force a fixed duration', async () => {
+  const size = 8 * 1024 * 1024;
+  const source = makeSource(size);
+  const min = 5 * 1024 * 1024;
+  const segments = await collect(source, {
+    mediaId: 'm_seg_hls_low_bitrate',
+    chunkSizeBytes: 8 * 1024 * 1024,
+    chunkSizeMinBytes: min,
+    chunkSizeMaxBytes: 8 * 1024 * 1024,
+    durationSec: 24,
+    durationRangeSec: { min: 4, max: 8 }
+  });
+
+  assert.ok(segments.length >= 3);
+  assert.equal(segments.reduce((sum, segment) => sum + segment.sizeBytes, 0), size);
+  const body = segments.slice(0, -1);
+  assert.ok(body.some((segment) => segment.sizeBytes < min), '低码率时不应为了满足大小下限而固定时长');
+  assert.ok(new Set(body.map((segment) => segment.sizeBytes)).size > 1, 'HLS 分片大小应随机');
+  for (const segment of body) {
+    const duration = segment.endSec - segment.startSec;
+    assert.ok(duration >= 3.9 && duration <= 8.1);
+  }
+});
+
 test('large max range still splits a small file into random chunks', async () => {
   const size = 5 * 1024 * 1024;
   const source = makeSource(size);

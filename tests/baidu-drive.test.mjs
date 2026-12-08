@@ -25,6 +25,7 @@ test('Baidu Drive path and key helpers', () => {
   assert.equal(baiduFileName('bk::m::poster::0'), 'poster.jpg');
   assert.equal(baiduFileName('bk::m::seg::3'), 'seg_0003.bin');
   assert.equal(baiduFileName('bk::m::other::0'), 'blob.bin');
+  assert.equal(baiduFileName('bk::m::seg::0', { remoteName: 'a1b2c3d4.bin' }), 'a1b2c3d4.bin');
 });
 
 test('Baidu Drive OAuth URL and token normalization', () => {

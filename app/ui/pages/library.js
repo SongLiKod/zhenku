@@ -4,6 +4,7 @@ import { getBackends } from '../../services/backends.js';
 import { securityState } from '../../services/security.js';
 import { loadCloudAppMedia, loadCloudRawPage, getCloudStreamUrl, clearCloudStreamUrl, previewCloudMedia, downloadCloudMedia, deleteCloudItem, renameCloudItem } from '../../services/cloud.js';
 import { ensureUnlocked } from '../../ui/key-dialogs.js';
+import { attachDisplayName, resolveMediaDisplayName } from '../../services/media-privacy.js';
 import {
   debounce,
   escapeHtml,
@@ -27,6 +28,12 @@ import {
 } from '../../ui/components.js';
 import { icon } from '../../ui/icons.js';
 import { navigate } from '../../ui/router.js';
+
+function displayNameOf(item) {
+  return item?.displayName || item?.fileName || '未命名媒体';
+}
+
+let drawSequence = 0;
 
 const state = {
   search: '',
@@ -153,16 +160,18 @@ export async function render(root) {
       if (state.kind !== 'all' && item.kind !== state.kind) return false;
       if (state.encrypted === 'yes' && !item.encrypted) return false;
       if (state.encrypted === 'no' && item.encrypted) return false;
-      if (keyword && !String(item.fileName || '').toLowerCase().includes(keyword)) return false;
+      if (keyword && !String(displayNameOf(item)).toLowerCase().includes(keyword)) return false;
       return true;
     });
   }
 
   function cloudCardHtml(item) {
+    const name = displayNameOf(item);
+    const locked = item.encrypted && !securityState().unlocked;
     return `
-      <article class="media-card" data-cloud-id="${escapeHtml(item.id)}" tabindex="0" role="button" aria-label="${escapeHtml(item.fileName)}">
+      <article class="media-card" data-cloud-id="${escapeHtml(item.id)}" tabindex="0" role="button" aria-label="${escapeHtml(name)}">
         <div class="media-poster" data-cloud-poster="${escapeHtml(item.id)}">
-          ${item.thumbnailUrl ? `<img src="${escapeHtml(item.thumbnailUrl)}" alt="" loading="lazy" />` : `<div class="poster-placeholder">${icon(kindIcon(item.kind), 30)}</div>`}
+          ${!locked && item.thumbnailUrl ? `<img src="${escapeHtml(item.thumbnailUrl)}" alt="" loading="lazy" />` : `<div class="poster-placeholder">${icon(kindIcon(item.kind), 30)}</div>`}
           <div class="media-badges">
             <span class="badge accent">云端</span>
             ${item.pending ? '<span class="badge warn">索引待读取</span>' : item.raw ? '<span class="badge outline">原始文件</span>' : modeBadge(item.mode)}
@@ -172,7 +181,7 @@ export async function render(root) {
         </div>
         <div class="media-body">
           <div class="media-name-row">
-            <div class="media-name truncate">${escapeHtml(item.fileName)}</div>
+            <div class="media-name truncate">${escapeHtml(name)}</div>
             ${item.pending
               ? `<button type="button" class="btn sm" data-cloud-retry="${escapeHtml(item.id)}">重试</button>`
               : `<button type="button" class="btn sm ghost cloud-more" data-cloud-actions="${escapeHtml(item.id)}" aria-label="云端操作" title="云端操作">${icon('more', 14)}</button>`}
@@ -190,11 +199,13 @@ export async function render(root) {
   }
 
   function cloudRow(item) {
+    const name = displayNameOf(item);
+    const locked = item.encrypted && !securityState().unlocked;
     return `
-      <div class="media-row" data-cloud-id="${escapeHtml(item.id)}" tabindex="0" role="button" aria-label="${escapeHtml(item.fileName)}">
-        <div class="media-thumb" data-cloud-poster="${escapeHtml(item.id)}">${item.thumbnailUrl ? `<img src="${escapeHtml(item.thumbnailUrl)}" alt="" loading="lazy" />` : `<div class="poster-placeholder">${icon(kindIcon(item.kind), 17)}</div>`}</div>
+      <div class="media-row" data-cloud-id="${escapeHtml(item.id)}" tabindex="0" role="button" aria-label="${escapeHtml(name)}">
+        <div class="media-thumb" data-cloud-poster="${escapeHtml(item.id)}">${!locked && item.thumbnailUrl ? `<img src="${escapeHtml(item.thumbnailUrl)}" alt="" loading="lazy" />` : `<div class="poster-placeholder">${icon(kindIcon(item.kind), 17)}</div>`}</div>
         <div class="media-row-main">
-          <div class="media-row-title truncate">${escapeHtml(item.fileName)}</div>
+          <div class="media-row-title truncate">${escapeHtml(name)}</div>
           <div class="media-row-meta">
             <span>${item.pending ? '等待刷新' : formatBytes(item.sizeBytes)}</span>
             <span>·</span><span>${item.pending ? '索引读取失败' : item.raw ? '云端原始文件' : `${item.segmentCount} 片`}</span>
@@ -213,7 +224,9 @@ export async function render(root) {
   }
 
   async function hydrateCloudPosters(items) {
-    const targets = items.slice(0, 60).filter((item) => !item.raw && item.manifest?.poster);
+    const targets = items.slice(0, 60).filter((item) => !item.raw
+      && item.manifest?.poster
+      && !(item.encrypted && !securityState().unlocked));
     let cursor = 0;
     const workers = Array.from({ length: Math.min(6, targets.length) }, async () => {
       while (cursor < targets.length) {
@@ -225,7 +238,7 @@ export async function render(root) {
           if (!url) continue;
           const img = document.createElement('img');
           img.src = url;
-          img.alt = item.fileName;
+          img.alt = displayNameOf(item);
           img.loading = 'lazy';
           holder.querySelector('img')?.remove();
           holder.insertBefore(img, holder.firstChild);
@@ -348,7 +361,8 @@ export async function render(root) {
     }
   }
 
-  function drawCloud() {
+  function drawCloud(token = ++drawSequence) {
+    if (token !== drawSequence) return;
     if (state.cloudLoading) {
       statsEl.innerHTML = '';
       listEl.innerHTML = `<div class="card"><div class="card-body" style="display:flex;align-items:center;gap:12px"><div class="spinner"></div><div class="field-desc">正在读取云端索引与文件列表…</div></div></div>`;
@@ -451,12 +465,14 @@ export async function render(root) {
       const unlocked = await ensureUnlocked('预览云端加密素材需要先解锁主密钥', item.manifest);
       if (!unlocked) return;
     }
+    const displayName = await resolveMediaDisplayName(item);
+    item = { ...item, displayName, fileName: displayName };
     let objectUrl = null;
     let mediaEl = null;
     let closed = false;
     const controller = new AbortController();
     const modal = openModal({
-      title: item.fileName,
+      title: displayName,
       sub: `云端 · ${formatBytes(item.sizeBytes)}${item.raw ? ' · 原始文件' : ` · ${item.segmentCount} 片`} · v${APP_VERSION}`,
       size: 'wide',
       body: `<div class="player-loading" style="position:relative;min-height:260px;background:var(--surface)"><div class="player-loading-inner"><div class="spinner lg"></div><div class="player-loading-title">正在准备在线播放…</div><div class="player-loading-sub cloud-preview-status">连接云端并定位分片</div></div></div>`,
@@ -500,7 +516,7 @@ export async function render(root) {
     const renderBlob = (blob) => {
       objectUrl = URL.createObjectURL(blob);
       if (item.kind === 'image') {
-        body.innerHTML = `<img src="${objectUrl}" alt="${escapeHtml(item.fileName)}" style="max-height:68vh;width:auto;margin:0 auto;display:block" />`;
+        body.innerHTML = `<img src="${objectUrl}" alt="${escapeHtml(displayName)}" style="max-height:68vh;width:auto;margin:0 auto;display:block" />`;
       } else if (item.kind === 'video') {
         body.innerHTML = `<video src="${objectUrl}" controls autoplay playsinline style="width:100%;max-height:68vh;background:#000"></video>`;
       } else if (item.kind === 'audio') {
@@ -511,7 +527,7 @@ export async function render(root) {
       const mediaElement = body.querySelector('img, video, audio');
       mediaEl = mediaElement;
       if (mediaElement?.tagName === 'VIDEO') enhanceVideoFullscreen(mediaElement);
-      else if (mediaElement?.tagName === 'IMG') enhanceImageFullscreen(mediaElement, { title: item.fileName });
+      else if (mediaElement?.tagName === 'IMG') enhanceImageFullscreen(mediaElement, { title: displayName });
       mediaElement?.addEventListener('error', showDecodeError, { once: true });
     };
 
@@ -532,7 +548,7 @@ export async function render(root) {
         const streamUrl = await getCloudStreamUrl(item).catch(() => null);
         if (streamUrl && !closed) {
           if (item.kind === 'image') {
-            body.innerHTML = `<img src="${streamUrl}" alt="${escapeHtml(item.fileName)}" style="max-height:68vh;width:auto;margin:0 auto;display:block" />`;
+            body.innerHTML = `<img src="${streamUrl}" alt="${escapeHtml(displayName)}" style="max-height:68vh;width:auto;margin:0 auto;display:block" />`;
           } else if (item.kind === 'video') {
             body.innerHTML = `<video src="${streamUrl}" controls autoplay playsinline style="width:100%;max-height:68vh;background:#000"></video>`;
           } else {
@@ -541,7 +557,7 @@ export async function render(root) {
           const mediaElement = body.querySelector('img, video, audio');
           mediaEl = mediaElement;
           if (mediaElement?.tagName === 'VIDEO') enhanceVideoFullscreen(mediaElement);
-          else if (mediaElement?.tagName === 'IMG') enhanceImageFullscreen(mediaElement, { title: item.fileName });
+          else if (mediaElement?.tagName === 'IMG') enhanceImageFullscreen(mediaElement, { title: displayName });
           let fallingBack = false;
           mediaElement?.addEventListener('error', async () => {
             if (closed) return;
@@ -582,6 +598,7 @@ export async function render(root) {
 
   function promptCloudName(item) {
     return new Promise((resolve) => {
+      const currentName = displayNameOf(item);
       let settled = false;
       const finish = (value) => {
         if (settled) return;
@@ -595,7 +612,7 @@ export async function render(root) {
         body: `
           <div class="field">
             <label class="field-label" for="cloudNewName">新名称</label>
-            <input class="input" id="cloudNewName" value="${escapeHtml(item.fileName)}" />
+            <input class="input" id="cloudNewName" value="${escapeHtml(currentName)}" />
             <div class="field-desc">扩展名会自动保留；一刻相册会同时重命名相册。</div>
           </div>
           <div class="modal-error" style="display:none;margin-top:10px;color:var(--danger);font-size:11.5px"></div>
@@ -642,9 +659,9 @@ export async function render(root) {
       toast('该云端媒体的索引尚未读取成功，请稍后点击“刷新云端”重试。', { type: 'warn', title: '索引待读取' });
       return;
     }
-    const canRename = !item.raw || item.backendType === 'webdav';
+    const canRename = (!item.raw || item.backendType === 'webdav') && !item.encrypted;
     const modal = openModal({
-      title: item.fileName,
+      title: displayNameOf(item),
       sub: `云端 · ${formatBytes(item.sizeBytes)}${item.raw ? ' · 原始文件' : ` · ${item.segmentCount} 片`}`,
       size: 'slim',
       body: `
@@ -668,7 +685,9 @@ export async function render(root) {
           if (!unlocked) return;
         }
         try {
-          const size = await downloadCloudMedia(item);
+          const displayName = await resolveMediaDisplayName(item);
+          const downloadItem = { ...item, fileName: displayName, displayName };
+          const size = await downloadCloudMedia(downloadItem);
           toast(`已下载 ${formatBytes(size)}，不会写入本地媒体库`, { type: 'ok', title: '下载完成' });
         } catch (error) {
           toast(error.message, { type: 'err', title: '下载失败' });
@@ -695,7 +714,7 @@ export async function render(root) {
           : `该媒体的 ${item.segmentCount} 个分片、封面和索引`;
         const ok = await confirmDialog({
           title: '删除云端文件？',
-          message: `将从云端永久删除「${item.fileName}」的${detail.replace(/^该/, '')}。此操作不可撤销。`,
+          message: `将从云端永久删除「${displayNameOf(item)}」的${detail.replace(/^该/, '')}。此操作不可撤销。`,
           confirmText: '删除',
           danger: true
         });
@@ -712,11 +731,15 @@ export async function render(root) {
   }
 
   async function draw() {
+    const token = ++drawSequence;
     if (state.source === 'cloud') {
-      drawCloud();
+      drawCloud(token);
       return;
     }
     const all = await listMedia();
+    // 解锁 / 切换筛选时可能有多个 draw 并发；只允许最新一次写入 DOM，
+    // 避免较早开始、较晚返回的“锁定状态”结果覆盖解锁后的名称。
+    if (token !== drawSequence) return;
     const stats = mediaStats(all);
     statsEl.innerHTML = [
       statCard({ label: '媒体总数', value: stats.count, unit: '项', iconName: 'layers' }),
@@ -732,7 +755,7 @@ export async function render(root) {
       if (state.status === 'uploaded' && media.status !== 'uploaded') return false;
       if (state.encrypted === 'yes' && !media.encrypted) return false;
       if (state.encrypted === 'no' && media.encrypted) return false;
-      if (keyword && !String(media.fileName).toLowerCase().includes(keyword)) return false;
+      if (keyword && !String(displayNameOf(media)).toLowerCase().includes(keyword)) return false;
       return true;
     });
 
@@ -798,8 +821,9 @@ export async function render(root) {
   }
 
   function mediaCardHtml(media) {
+    const name = displayNameOf(media);
     return `
-      <article class="media-card" data-media-id="${media.id}" tabindex="0" role="button" aria-label="${escapeHtml(media.fileName)}">
+      <article class="media-card" data-media-id="${media.id}" tabindex="0" role="button" aria-label="${escapeHtml(name)}">
         <div class="media-poster" data-poster="${media.id}">
           <div class="poster-placeholder">${icon(kindIcon(media.kind), 30)}</div>
           <div class="media-badges">
@@ -810,7 +834,7 @@ export async function render(root) {
           ${media.durationSec ? `<div class="media-duration">${formatDuration(media.durationSec)}</div>` : ''}
         </div>
         <div class="media-body">
-          <div class="media-name truncate">${escapeHtml(media.fileName)}</div>
+          <div class="media-name truncate">${escapeHtml(name)}</div>
           <div class="media-meta">
             <span>${formatBytes(media.sizeBytes)}</span>
             <span class="sep"></span>
@@ -829,13 +853,14 @@ export async function render(root) {
   }
 
   function mediaRow(media) {
+    const name = displayNameOf(media);
     return `
-      <div class="media-row" data-media-id="${media.id}" tabindex="0" role="button" aria-label="${escapeHtml(media.fileName)}">
+      <div class="media-row" data-media-id="${media.id}" tabindex="0" role="button" aria-label="${escapeHtml(name)}">
         <div class="media-thumb" data-poster="${media.id}">
           <div class="poster-placeholder">${icon(kindIcon(media.kind), 17)}</div>
         </div>
         <div class="media-row-main">
-          <div class="media-row-title truncate">${escapeHtml(media.fileName)}</div>
+          <div class="media-row-title truncate">${escapeHtml(name)}</div>
           <div class="media-row-meta">
             <span>${formatBytes(media.sizeBytes)}</span>
             ${media.durationSec ? `<span>·</span><span>${formatDuration(media.durationSec)}</span>` : ''}
@@ -861,7 +886,7 @@ export async function render(root) {
         if (!url) continue;
         const img = document.createElement('img');
         img.src = url;
-        img.alt = media.fileName;
+        img.alt = displayNameOf(media);
         img.loading = 'lazy';
         holder.querySelector('img')?.remove();
         holder.insertBefore(img, holder.firstChild);
@@ -1015,8 +1040,11 @@ export async function render(root) {
   const refresh = debounce(() => draw(), 450);
   const offMedia = on('media:changed', refresh);
   const offUpload = on('upload:update', refresh);
-  const offSecurity = on('security', () => {
+  const offSecurity = on('security', async () => {
     revokeAllPosterUrls();
+    if (state.source === 'cloud' && Array.isArray(state.cloudItems)) {
+      state.cloudItems = await Promise.all(state.cloudItems.map(attachDisplayName));
+    }
     draw();
   });
 

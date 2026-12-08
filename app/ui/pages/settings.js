@@ -254,7 +254,7 @@ export async function render(root, params = {}) {
             ${rangeRow({
               id: 'segmentSizeMinMB',
               title: '分片大小下限',
-              desc: '每个分片的大小会在此范围随机；下限不能高于上限（1–200 MB）。',
+              desc: '模式 A 每个分片大小在此范围随机；模式 B 优先按时长切分，可能与下限略有偏差（1–200 MB）。',
               min: 1,
               max: 200,
               value: settings.segmentSizeMinMB,
@@ -284,7 +284,7 @@ export async function render(root, params = {}) {
             ${rangeRow({
               id: 'hlsDurationMax',
               title: 'HLS 分片时长上限',
-              desc: '仅模式 B；最高 1800 秒（30 分钟），实际时长会因字节边界略有偏差。',
+              desc: '仅模式 B；最高 1800 秒（30 分钟）。实际时长会在范围内随机，并受码率与大小上限约束。',
               min: 1,
               max: 1800,
               value: settings.hlsDurationMax,

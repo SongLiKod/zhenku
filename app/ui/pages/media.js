@@ -9,6 +9,7 @@ import { enqueueUpload } from '../../services/upload.js';
 import { exportMedia } from '../../services/playback.js';
 import { getBackend, backendIdsOf } from '../../services/backends.js';
 import { securityState } from '../../services/security.js';
+import { redactManifestForDisplay } from '../../services/media-privacy.js';
 import { buildHlsPlaylist, manifestFileName, modeShort } from '../../core/manifest.js';
 import {
   confirmDialog,
@@ -56,7 +57,7 @@ function previewMarkup(media, posterUrl) {
 
   const clickable = ['video', 'audio', 'image'].includes(media.kind);
   const mediaTag = posterUrl
-    ? `<img src="${posterUrl}" alt="${escapeHtml(media.fileName)}" />`
+    ? `<img src="${posterUrl}" alt="${escapeHtml(media.displayName || media.fileName)}" />`
     : `<div class="preview-empty">${icon(media.kind === 'video' ? 'video' : media.kind === 'audio' ? 'music' : 'image', 40)}<div>${posterUrl ? '' : '暂无可用缩略图'}</div></div>`;
 
   return `
@@ -106,6 +107,8 @@ export async function render(root, params) {
     }
   }
 
+  const displayName = media.displayName || media.fileName;
+  const displayManifest = redactManifestForDisplay(media);
   const segments = media.manifest?.segments || [];
   const fingerprint = media.manifest?.cipher?.keyFingerprint || '—';
 
@@ -118,7 +121,7 @@ export async function render(root, params) {
     </div>
     ${pageHead({
       eyebrow: 'MEDIA DETAIL',
-      title: media.fileName,
+      title: displayName,
       sub: `${formatBytes(media.sizeBytes)}${media.durationSec ? ` · ${formatDuration(media.durationSec)}` : ''}${media.width ? ` · ${media.width}×${media.height}` : ''} · ${relativeTime(media.createdAt)}`,
       actions: `
         <button class="btn primary" id="playButton">${icon('play')}${media.kind === 'image' ? '查看原图' : '在线播放'}</button>
@@ -173,10 +176,16 @@ export async function render(root, params) {
               ${infoRow('时长 / 分辨率', media.durationSec || media.width ? `${formatDuration(media.durationSec)} · ${media.width || '—'}×${media.height || '—'}` : '—')}
               ${infoRow('码率 / 帧率', `${formatBitRate(media.bitRate)} · ${media.frameRate ? `${media.frameRate} fps` : '—'}`)}
               ${infoRow('切片模式', `${modeShort(media.mode)} · ${media.segmentCount} 片`)}
+              ${!locked && media.manifest?.slice?.actualSegmentSizeRangeBytes
+                ? infoRow('实际分片大小', `${formatBytes(media.manifest.slice.actualSegmentSizeRangeBytes.minBytes)} – ${formatBytes(media.manifest.slice.actualSegmentSizeRangeBytes.maxBytes)}`)
+                : ''}
+              ${!locked && media.mode === 'hls' && media.manifest?.slice?.actualHlsDurationRangeSec
+                ? infoRow('实际分片时长', `${Number(media.manifest.slice.actualHlsDurationRangeSec.min).toFixed(2)} – ${Number(media.manifest.slice.actualHlsDurationRangeSec.max).toFixed(2)} s`)
+                : ''}
               ${infoRow('加密', media.encrypted ? '开启' : '关闭', { className: media.encrypted ? 'text-warn' : '' })}
               ${media.encrypted ? infoRow('密钥指纹', `<span class="fingerprint">${escapeHtml(fingerprint)}</span>`, { html: true }) : ''}
               ${infoRow('存储后端', `${backendText}${backendIds.length > 1 ? ' · 多后端镜像' : ''}`)}
-              ${infoRow('存储目录 / 相册', media.directoryName || '默认（文件名）')}
+              ${infoRow('存储目录 / 相册', locked ? '加密素材（解锁后显示）' : (media.directoryName || '默认（文件名）'))}
               ${infoRow('后端引用', media.backendRef || media.backendId || '—')}
               ${infoRow('上传状态', `${media.uploadedSegments || 0} / ${media.segmentCount} 片`, { className: media.status === 'uploaded' ? 'text-ok' : 'text-warn' })}
               ${infoRow('创建时间', formatDate(media.createdAt))}
@@ -201,7 +210,7 @@ export async function render(root, params) {
             </div>
           </div>
           <div class="card-body">
-            <div class="manifest-box"><pre>${escapeHtml(JSON.stringify(media.manifest, null, 2).slice(0, 1400))}${JSON.stringify(media.manifest, null, 2).length > 1400 ? '\n…' : ''}</pre></div>
+            <div class="manifest-box"><pre>${escapeHtml(JSON.stringify(displayManifest, null, 2).slice(0, 1400))}${JSON.stringify(displayManifest, null, 2).length > 1400 ? '\n…' : ''}</pre></div>
             <div class="btn-row" style="margin-top:12px">
               <button class="btn sm" id="openManifest">${icon('eye', 13)}完整索引</button>
               <button class="btn sm" id="copyManifest">${icon('copy', 13)}复制</button>
@@ -234,7 +243,7 @@ export async function render(root, params) {
   });
 
   const openManifestModal = () => {
-    const json = JSON.stringify(media.manifest, null, 2);
+    const json = JSON.stringify(displayManifest, null, 2);
     const modal = openModal({
       title: '完整索引',
       sub: `${media.id} · schema ${media.manifest?.schemaVersion || '—'}`,
@@ -267,14 +276,14 @@ export async function render(root, params) {
     if (media.mode === 'hls' && !media.encrypted) {
       downloadBlob(new Blob([buildHlsPlaylist(media.manifest)], { type: 'application/vnd.apple.mpegurl' }), name);
     } else {
-      downloadBlob(new Blob([JSON.stringify(media.manifest, null, 2)], { type: 'application/json' }), media.mode === 'hls' ? 'manifest.json' : name);
+      downloadBlob(new Blob([JSON.stringify(displayManifest, null, 2)], { type: 'application/json' }), media.mode === 'hls' ? 'manifest.json' : name);
     }
   };
 
   root.querySelector('#viewManifest')?.addEventListener('click', openManifestModal);
   root.querySelector('#openManifest')?.addEventListener('click', openManifestModal);
   root.querySelector('#copyManifest')?.addEventListener('click', async () => {
-    await copyToClipboard(JSON.stringify(media.manifest, null, 2));
+    await copyToClipboard(JSON.stringify(displayManifest, null, 2));
     toast('索引 JSON 已复制', { type: 'ok' });
   });
   root.querySelector('#downloadManifest')?.addEventListener('click', () => {
@@ -334,7 +343,7 @@ export async function render(root, params) {
   root.querySelector('#deleteButton')?.addEventListener('click', async () => {
     const ok = await confirmDialog({
       title: '删除媒体',
-      message: `将删除「${media.fileName}」的索引与全部分片${media.encrypted ? '（密文）' : ''}，且无法恢复。确定继续吗？`,
+      message: `将删除「${displayName}」的索引与全部分片${media.encrypted ? '（密文）' : ''}，且无法恢复。确定继续吗？`,
       confirmText: '删除',
       danger: true
     });

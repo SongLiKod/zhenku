@@ -32,7 +32,8 @@ export function parseGoogleDriveKey(key) {
   };
 }
 
-export function googleDriveFileName(key) {
+export function googleDriveFileName(key, meta = null) {
+  if (meta?.remoteName) return meta.remoteName;
   const { kind, index } = parseGoogleDriveKey(key);
   if (kind === 'manifest') return 'manifest.json';
   if (kind === 'poster') return 'poster.jpg';
@@ -227,7 +228,7 @@ export class GoogleDriveAdapter {
     const { mediaId, kind } = parseGoogleDriveKey(key);
     const { folder } = await this.resolveMediaFolder(mediaId, { create: true });
     if (!folder) throw new Error('Google Drive 媒体目录创建失败');
-    const name = googleDriveFileName(key);
+    const name = googleDriveFileName(key, meta);
     const metadata = {
       name,
       parents: [folder.id],
@@ -266,7 +267,7 @@ export class GoogleDriveAdapter {
 
   async download(key, meta = null) {
     const { mediaId } = parseGoogleDriveKey(key);
-    const file = await this.findFile(mediaId, googleDriveFileName(key));
+    const file = await this.findFile(mediaId, googleDriveFileName(key, meta));
     if (!file) throw new Error(`Google Drive 文件不存在：${key}`);
     const response = await this.request('GET', googleDriveContentUrl(file.id));
     if (response.status !== 200 && response.status !== 206) {
@@ -279,7 +280,7 @@ export class GoogleDriveAdapter {
 
   async stat(key, meta = null) {
     const { mediaId } = parseGoogleDriveKey(key);
-    const file = await this.findFile(mediaId, googleDriveFileName(key));
+    const file = await this.findFile(mediaId, googleDriveFileName(key, meta));
     if (!file) return null;
     return {
       key,
@@ -506,7 +507,8 @@ export class GoogleDriveAdapter {
     const specs = [];
     let offset = 0;
     for (const segment of segments) {
-      const name = googleDriveFileName(`${this.id}::${media.id}::seg::${segment.index}`);
+      const name = segment.remoteName
+        || googleDriveFileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const file = byName.get(name);
       if (!file) throw new Error(`Google Drive 分片不存在：${name}`);
       const start = offset;

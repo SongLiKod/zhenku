@@ -27,11 +27,12 @@ import { fromBase64, sha256Bytes, toBase64, utf8 } from '../crypto/util.js';
 import { validateManifest } from '../core/manifest.js';
 import { safeFileName } from '../utils.js';
 import { clearMediaCache } from './cache.js';
+import { attachDisplayName, mediaDisplayName } from './media-privacy.js';
 
 const posterUrls = new Map();
 
 export async function listMedia(filters = {}) {
-  const all = await dbAll('media');
+  const all = await Promise.all((await dbAll('media')).map(attachDisplayName));
   const keyword = String(filters.search || '').trim().toLowerCase();
   return all
     .filter((media) => (filters.kind && filters.kind !== 'all' ? media.kind === filters.kind : true))
@@ -42,12 +43,15 @@ export async function listMedia(filters = {}) {
       if (filters.status === 'uploaded') return media.status === 'uploaded';
       return true;
     })
-    .filter((media) => (keyword ? String(media.fileName || '').toLowerCase().includes(keyword) : true))
+    .filter((media) => (keyword
+      ? String(media.displayName || media.fileName || '').toLowerCase().includes(keyword)
+      : true))
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 }
 
 export async function getMedia(id) {
-  return dbGet('media', id);
+  const media = await dbGet('media', id);
+  return media ? attachDisplayName(media) : media;
 }
 
 export async function updateMedia(id, patch) {
@@ -120,7 +124,7 @@ export async function deleteMedia(id) {
   }
   await dbDelete('media', id);
   revokePosterUrl(id);
-  await log('info', 'media', `已删除媒体：${media.fileName}`, { mediaId: id });
+  await log('info', 'media', `已删除媒体：${mediaDisplayName(media)}`, { mediaId: id });
   emit('media:deleted', id);
   emit('media:changed', null);
   return true;

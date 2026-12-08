@@ -32,7 +32,8 @@ export function parseBaiduKey(key) {
   };
 }
 
-export function baiduFileName(key) {
+export function baiduFileName(key, meta = null) {
+  if (meta?.remoteName) return meta.remoteName;
   const { kind, index } = parseBaiduKey(key);
   if (kind === 'manifest') return 'manifest.json';
   if (kind === 'poster') return 'poster.jpg';
@@ -270,7 +271,7 @@ export class BaiduDriveAdapter {
     const { folder, path: folderPath } = await this.resolveMediaFolder(mediaId, { create: true });
     if (!folder) throw new Error('百度网盘媒体目录创建失败');
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    const filename = baiduFileName(key);
+    const filename = baiduFileName(key, meta);
     const filePath = `${folderPath}/${filename}`;
     const existing = await this.findFile(folderPath, filename);
     if (existing) await this.removePath(filePath);
@@ -369,7 +370,7 @@ export class BaiduDriveAdapter {
   async download(key, meta = null) {
     const { mediaId } = parseBaiduKey(key);
     const { path: folderPath } = await this.resolveMediaFolder(mediaId);
-    const file = await this.findFile(folderPath, baiduFileName(key));
+    const file = await this.findFile(folderPath, baiduFileName(key, meta));
     if (!file) throw new Error(`百度网盘文件不存在：${key}`);
     return this.downloadUrl(await this.downloadInfo(file.fs_id));
   }
@@ -377,7 +378,7 @@ export class BaiduDriveAdapter {
   async stat(key, meta = null) {
     const { mediaId } = parseBaiduKey(key);
     const { path: folderPath } = await this.resolveMediaFolder(mediaId);
-    const file = await this.findFile(folderPath, baiduFileName(key));
+    const file = await this.findFile(folderPath, baiduFileName(key, meta));
     if (!file) return null;
     return {
       key,
@@ -571,7 +572,8 @@ export class BaiduDriveAdapter {
     const specs = [];
     let offset = 0;
     for (const segment of segments) {
-      const name = baiduFileName(`${this.id}::${media.id}::seg::${segment.index}`);
+      const name = segment.remoteName
+        || baiduFileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const file = byName.get(name);
       if (!file) throw new Error(`百度网盘分片不存在：${name}`);
       const start = offset;

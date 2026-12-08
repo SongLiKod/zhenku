@@ -60,6 +60,7 @@ async function readSegmentBlob(media, segment, scope) {
     fileName: media.fileName,
     directoryName: media.directoryName || '',
     mediaId: media.id,
+    remoteName: segment.remoteName || null,
     manifestFsid: media.manifest?._manifestFsid || null,
     remoteAlbumId: media.manifest?.remoteAlbum?.id || null,
     remoteAlbumTitle: media.manifest?.remoteAlbum?.title || null,

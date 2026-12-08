@@ -4,6 +4,7 @@ import { dbGet } from '../db.js';
 import { assembleMedia } from './playback.js';
 import { downloadBlob } from '../utils.js';
 import { isDesktop, registerStreamUrl } from '../desktop.js';
+import { attachDisplayName } from './media-privacy.js';
 
 const streamUrls = new Map();
 const STREAM_URL_TTL_MS = 10 * 60 * 1000;
@@ -47,7 +48,7 @@ export async function loadCloudMedia(backendId, options = {}) {
   const warning = adapter.lastListWarning || null;
   // 云端索引只记录当前后端的副本；如果本机有同 mediaId 的多后端记录，
   // 合并 backendIds，让播放/预览能在某个后端副本损坏时回退到其它后端。
-  const merged = await mergeBackendIds(items);
+  const merged = await Promise.all((await mergeBackendIds(items)).map(attachDisplayName));
   const result = merged.sort((a, b) => {
     const left = a.createdAt ? new Date(a.createdAt).getTime() : 0;
     const right = b.createdAt ? new Date(b.createdAt).getTime() : 0;
@@ -173,6 +174,9 @@ export async function deleteCloudItem(item) {
 /** 修改云端媒体的显示名（一刻相册会同时重命名相册）。 */
 export async function renameCloudItem(item, newName) {
   if (!item?.backendId) throw new Error('缺少云端媒体信息');
+  if (item.encrypted) {
+    throw new Error('加密素材暂不支持云端重命名；请先解锁后在媒体库中管理');
+  }
   const backend = getBackend(item.backendId);
   if (!backend) throw new Error('该云端媒体所属的存储后端已删除');
   const adapter = createAdapter(backend);
