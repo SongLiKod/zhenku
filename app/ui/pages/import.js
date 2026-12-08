@@ -334,7 +334,7 @@ export async function render(root, params = {}) {
       <div class="info-row"><span class="info-key">总大小</span><span class="info-val">${formatBytes(totalBytes)}</span></div>
       <div class="info-row"><span class="info-key">预估分片</span><span class="info-val">${estimated} 片</span></div>
       <div class="info-row"><span class="info-key">分片大小范围</span><span class="info-val">${minMB}–${maxMB} MB · 随机</span></div>
-      ${state.mode === 'hls' ? `<div class="info-row"><span class="info-key">HLS 时长范围</span><span class="info-val">${minSec}–${maxSec} s · 随机</span></div>` : ''}
+      ${state.mode === 'hls' ? `<div class="info-row"><span class="info-key">HLS 时长范围</span><span class="info-val">${minSec}–${maxSec} s · 随机优先</span></div>` : ''}
       <div class="info-row"><span class="info-key">切片模式</span><span class="info-val">${state.mode === 'hls' ? '模式 B · HLS' : '模式 A · 自定义'}</span></div>
       <div class="info-row"><span class="info-key">加密</span><span class="info-val">${state.encrypted ? '开启' : '关闭'}</span></div>
       <div class="info-row"><span class="info-key">目标后端</span><span class="info-val">${escapeHtml(backendNames || '未选择')}${selected.length > 1 ? ' · 镜像' : ''}</span></div>
@@ -343,7 +343,7 @@ export async function render(root, params = {}) {
     startButton.disabled = isImporting() || pending.length === 0;
     stopButton.hidden = !isImporting();
     summaryHint.textContent = state.mode === 'hls'
-      ? '浏览器无法执行 FFmpeg TS 封装，当前以字节无损切片 + HLS 风格索引演示；真实 HLS 请使用桌面/移动端引擎。'
+      ? '模式 B 优先按 HLS 时长范围随机切分，大小范围作为上传上限约束；浏览器不做 FFmpeg TS 封装，真实 HLS 请使用桌面/移动端引擎。'
       : '分片大小与并发数可在设置中调整；备份成功后可在线播放或导出原文件。';
   }
 

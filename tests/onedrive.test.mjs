@@ -28,6 +28,7 @@ test('OneDrive path and key helpers', () => {
   assert.equal(oneDriveFileName('bk::m::poster::0'), 'poster.jpg');
   assert.equal(oneDriveFileName('bk::m::seg::3'), 'seg_0003.bin');
   assert.equal(oneDriveFileName('bk::m::other::0'), 'blob.bin');
+  assert.equal(oneDriveFileName('bk::m::seg::0', { remoteName: 'a1b2c3d4.bin' }), 'a1b2c3d4.bin');
 });
 
 test('OneDrive Graph URLs encode path segments', () => {

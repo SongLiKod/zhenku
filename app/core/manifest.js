@@ -3,6 +3,8 @@
  * 字段与 PRD 9.2 对齐，并增加 Web 端演示所需的少量扩展字段。
  */
 
+import { randomBytes } from '../crypto/util.js';
+
 export const SCHEMA_VERSION = '1.0';
 
 export const MODE_LABELS = {
@@ -19,12 +21,27 @@ export function segmentFileName(index, mode) {
   return mode === 'hls' ? `seg_${padded}.ts` : `${padded}.bin`;
 }
 
+function randomHex(bytes = 8) {
+  return [...randomBytes(bytes)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** 新分片使用随机名，避免一眼看出序号和切片规律。 */
+export function randomSegmentName(mode = 'custom') {
+  return `${randomHex(8)}.${mode === 'hls' ? 'ts' : 'bin'}`;
+}
+
+/** 加密素材在未解锁时展示的匿名媒体名。 */
+export function randomMediaName() {
+  return `enc_${randomHex(10)}.bin`;
+}
+
 export function buildManifest(input) {
   const {
     mediaId,
     mode = 'custom',
     encrypted = false,
     cipher = null,
+    privateMeta = null,
     source,
     segments,
     poster = null,
@@ -40,6 +57,7 @@ export function buildManifest(input) {
     mode,
     encrypted,
     cipher: encrypted ? cipher : null,
+    privateMeta: encrypted ? (privateMeta || null) : null,
     source,
     segments,
     poster,
@@ -49,9 +67,11 @@ export function buildManifest(input) {
       segmentSizeBytes: slice.segmentSizeBytes || 0,
       configuredSegmentSizeBytes: slice.configuredSegmentSizeBytes || slice.segmentSizeBytes || 0,
       segmentSizeRangeBytes: slice.segmentSizeRangeBytes || null,
+      actualSegmentSizeRangeBytes: slice.actualSegmentSizeRangeBytes || null,
       segmentCount: segments.length,
       hlsDurationSec: slice.hlsDurationSec || null,
       hlsDurationRangeSec: slice.hlsDurationRangeSec || null,
+      actualHlsDurationRangeSec: slice.actualHlsDurationRangeSec || null,
       randomized: Boolean(slice.randomized),
       // Web Demo 说明：浏览器端无法调用 ffmpeg 做真正的 TS 封装。
       // 切片仍是逐字节无损的，播放时按索引重组；桌面/移动端可替换为真实 HLS。

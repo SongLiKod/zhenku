@@ -199,6 +199,7 @@ export async function unlock(password) {
       throw new Error('口令错误');
     }
     setMemoryKey(masterKey);
+    emit('security', securityState());
     await log('info', 'security', '已解锁固定密码主密钥');
     return securityState();
   }
@@ -221,6 +222,7 @@ export async function unlock(password) {
     throw new Error('密钥指纹不匹配，请检查口令或导入备份密钥');
   }
   setMemoryKey(masterKey);
+  emit('security', securityState());
   await log('info', 'security', '已解锁主密钥');
   return securityState();
 }

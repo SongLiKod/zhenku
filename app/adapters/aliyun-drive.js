@@ -30,7 +30,8 @@ export function parseAliyunKey(key) {
   };
 }
 
-export function aliyunFileName(key) {
+export function aliyunFileName(key, meta = null) {
+  if (meta?.remoteName) return meta.remoteName;
   const { kind, index } = parseAliyunKey(key);
   if (kind === 'manifest') return 'manifest.json';
   if (kind === 'poster') return 'poster.jpg';
@@ -285,7 +286,7 @@ export class AliyunDriveAdapter {
     if (!folder) throw new Error('阿里云盘媒体目录创建失败');
     const driveId = await this.ensureDriveId();
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    const filename = aliyunFileName(key);
+    const filename = aliyunFileName(key, meta);
 
     const existingFiles = (await this.listFolder(folder.file_id))
       .filter((entry) => entry.type !== FOLDER_TYPE && entry.name === filename);
@@ -341,14 +342,14 @@ export class AliyunDriveAdapter {
 
   async download(key, meta = null) {
     const { mediaId } = parseAliyunKey(key);
-    const file = await this.findFile(mediaId, aliyunFileName(key));
+    const file = await this.findFile(mediaId, aliyunFileName(key, meta));
     if (!file) throw new Error(`阿里云盘文件不存在：${key}`);
     return this.downloadUrl(await this.downloadInfo(file.file_id));
   }
 
   async stat(key, meta = null) {
     const { mediaId } = parseAliyunKey(key);
-    const file = await this.findFile(mediaId, aliyunFileName(key));
+    const file = await this.findFile(mediaId, aliyunFileName(key, meta));
     if (!file) return null;
     return {
       key,
@@ -527,7 +528,8 @@ export class AliyunDriveAdapter {
     const specs = [];
     let offset = 0;
     for (const segment of segments) {
-      const name = aliyunFileName(`${this.id}::${media.id}::seg::${segment.index}`);
+      const name = segment.remoteName
+        || aliyunFileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const file = byName.get(name);
       if (!file) throw new Error(`阿里云盘分片不存在：${name}`);
       const start = offset;

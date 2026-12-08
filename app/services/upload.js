@@ -13,6 +13,7 @@ import { createAdapter } from '../adapters/index.js';
 import { getBackend, backendIdsOf } from './backends.js';
 import { getSettings } from './settings.js';
 import { log } from './logs.js';
+import { mediaDisplayName } from './media-privacy.js';
 import { sleep } from '../utils.js';
 
 const items = new Map();
@@ -160,7 +161,7 @@ export function retryUpload(mediaId) {
 async function loadMediaItem(item) {
   const media = await dbGet('media', item.mediaId);
   if (!media) throw new Error('媒体记录已不存在');
-  item.name = media.fileName;
+  item.name = mediaDisplayName(media);
   const backends = backendIdsOf(media).map((id) => getBackend(id)).filter(Boolean);
   if (!backends.length) throw new Error('媒体没有可用的存储后端');
   item.backendName = backends.map((backend) => backend.name).join(' + ');
@@ -233,6 +234,7 @@ async function processItem(mediaId) {
           role: 'segment',
           index: segment.index,
           mode: media.mode,
+          remoteName: segment.remoteName || null,
           expectedSize: Number(segment.sizeBytes) || null,
           sha256: segment.sha256 || null,
           encrypted: Boolean(media.encrypted)
@@ -327,7 +329,7 @@ async function processItem(mediaId) {
     touch(item);
     emit('media:changed', media);
     emit('upload:done', media);
-    await log('info', 'upload', `上传完成：${media.fileName}`, {
+    await log('info', 'upload', `上传完成：${mediaDisplayName(media)}`, {
       mediaId: media.id,
       backend: backendList.map((backend) => backend.name).join(' + '),
       segments: segments.length

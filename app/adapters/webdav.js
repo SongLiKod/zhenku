@@ -66,7 +66,8 @@ function mediaDirName(fileName, mediaId, customName = '') {
   return base;
 }
 
-function segmentFileName(key) {
+function segmentFileName(key, meta = null) {
+  if (meta?.remoteName) return meta.remoteName;
   const parts = String(key || '').split('::');
   if (parts[2] === 'manifest') return 'manifest.json';
   if (parts[2] === 'poster') return 'poster.jpg';
@@ -132,7 +133,7 @@ export class WebdavAdapter {
   async fileUrl(key, meta = null) {
     const { mediaId } = parseMediaKey(key);
     const directory = await this.directoryFor(mediaId, meta);
-    return `${this.baseUrl}/${encodeURIComponent(directory)}/${encodeURIComponent(segmentFileName(key))}`;
+    return `${this.baseUrl}/${encodeURIComponent(directory)}/${encodeURIComponent(segmentFileName(key, meta))}`;
   }
 
   headers(extra = {}) {
@@ -324,7 +325,7 @@ export class WebdavAdapter {
     const { mediaId } = parseMediaKey(key);
     const directory = await this.directoryFor(mediaId, meta);
     await this.ensureDirectory(directory);
-    const url = `${this.baseUrl}/${encodeURIComponent(directory)}/${encodeURIComponent(segmentFileName(key))}`;
+    const url = `${this.baseUrl}/${encodeURIComponent(directory)}/${encodeURIComponent(segmentFileName(key, meta))}`;
     const response = await this.request('PUT', url, {
       headers: { 'content-type': blob.type || 'application/octet-stream' },
       body: blob
@@ -726,7 +727,8 @@ export class WebdavAdapter {
       const url = await this.fileUrl(key, {
         fileName: media.fileName,
         directoryName: media.directoryName || '',
-        mediaId: media.id
+        mediaId: media.id,
+        remoteName: segment.remoteName || null
       });
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);

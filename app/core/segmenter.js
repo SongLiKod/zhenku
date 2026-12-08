@@ -42,16 +42,31 @@ export async function* createSegments(file, options) {
   const sizes = [];
   let remaining = file.size;
   while (remaining > 0) {
-    // 剩余不足一个下限：只能作为最后一片（允许小于下限）。
-    if (remaining <= minBytes) {
+    // 模式 A：剩余不足一个下限时只能作为最后一片（允许小于下限）。
+    // 模式 B 以时长为主，不能因为剩余小于大小下限就把整段剩余一次性塞进最后一片，
+    // 否则最后一个分片的时分会明显超出时长上限。
+    if (!useDuration && remaining <= minBytes) {
       sizes.push(remaining);
       break;
     }
     let size;
     if (useDuration) {
-      const target = durationMin + Math.random() * (durationMax - durationMin);
+      // HLS 模式以时长范围为主：先按码率把目标时长换算成字节数。
+      // 大小下限可能和时长范围冲突（例如低码率视频 4 秒小于 5MB），此时优先保证时长随机，
+      // 只保留大小上限作为上传安全限制，否则所有分片都会被夹成同一个大小。
+      const durationFromBytes = (bytes) => (durationSec > 0 ? (bytes / file.size) * durationSec : 0);
+      const maxDurationBySize = durationFromBytes(maxBytes);
+      let upper = durationMax;
+      if (maxDurationBySize > 0) upper = Math.min(upper, maxDurationBySize);
+      upper = Math.max(0.5, upper);
+      let lower = Math.min(durationMin, upper);
+      if (upper < durationMin) {
+        // 即使把分片撑到大小上限也达不到时长下限时，在上限附近随机，避免固定时长。
+        lower = Math.max(0.5, upper * 0.7);
+      }
+      const target = lower + Math.random() * Math.max(0, upper - lower);
       size = Math.round((file.size * target) / durationSec);
-      size = Math.max(minBytes, Math.min(maxBytes, size));
+      size = Math.max(1, Math.min(maxBytes, size));
       // 剩余不足以再切出一个完整分片时，直接把剩余作为最后一片。
       if (size >= remaining) {
         sizes.push(remaining);

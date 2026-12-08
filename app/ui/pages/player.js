@@ -77,6 +77,7 @@ export async function render(root, params) {
     return;
   }
 
+  const displayName = media.displayName || media.fileName;
   if (!['image', 'video', 'audio'].includes(media.kind)) {
     root.innerHTML = `
       <div class="detail-top">
@@ -84,7 +85,7 @@ export async function render(root, params) {
       </div>
       ${pageHead({
         eyebrow: 'FILE BACKUP',
-        title: media.fileName,
+        title: displayName,
         sub: '该文件类型不支持浏览器内预览，但仍可完整导出原始字节。'
       })}
       <div class="card"><div class="card-body">
@@ -146,7 +147,7 @@ export async function render(root, params) {
       <div class="page-head" style="margin-bottom:14px">
         <div>
           <div class="page-eyebrow">${icon('playCircle', 13)}STREAM PLAYER</div>
-          <h1 class="page-title" style="font-size:clamp(19px,2.6vw,25px)">${escapeHtml(media.fileName)}</h1>
+          <h1 class="page-title" style="font-size:clamp(19px,2.6vw,25px)">${escapeHtml(displayName)}</h1>
           <p class="page-sub">${formatBytes(media.sizeBytes)} · ${segments.length} 片${media.width ? ` · ${media.width}×${media.height}` : ''} · ${escapeHtml(backend.name)}</p>
         </div>
       </div>
@@ -166,7 +167,7 @@ export async function render(root, params) {
         </div>
         <div class="player-meta-bar">
           <div>
-            <div class="player-title">${escapeHtml(media.fileName)}</div>
+            <div class="player-title">${escapeHtml(displayName)}</div>
             <div class="player-sub" id="playerSegmentInfo">${media.encrypted ? '解密后仅在内存中重组，不落明文缓存' : '按索引顺序读取分片并流式重组'}</div>
           </div>
           <div class="player-actions">
@@ -243,13 +244,13 @@ export async function render(root, params) {
     if (isImage) {
       const image = document.createElement('img');
       image.src = src;
-      image.alt = media.fileName;
+      image.alt = displayName;
       image.style.cssText = 'max-height:72vh;width:auto;margin:0 auto;display:block';
       image.addEventListener('error', () => {
         stage.innerHTML = `<div class="player-loading" style="position:relative;min-height:260px;background:var(--surface)"><div class="player-loading-inner"><div class="empty-icon" style="margin-bottom:0">${icon('alert', 26)}</div><div class="player-loading-title">浏览器无法预览该图片</div><div class="player-loading-sub">文件已还原，但当前浏览器不支持该图片编码（如 HEIC/AVIF）。可尝试导出后用系统看图工具打开。</div></div></div>`;
       });
       stage.appendChild(image);
-      enhanceImageFullscreen(image, { title: media.fileName });
+      enhanceImageFullscreen(image, { title: displayName });
       stage.style.minHeight = '0';
       const info = root.querySelector('#playerSegmentInfo');
       if (info) info.textContent = `图片原图 · ${formatBytes(size)}${media.encrypted ? ' · 已解密' : ''}`;
@@ -346,7 +347,7 @@ export async function render(root, params) {
             streaming: true,
             onError: () => load(true)
           });
-          await log('info', 'playback', `开始本地流式播放：${media.fileName}`, {
+          await log('info', 'playback', `开始本地流式播放：${displayName}`, {
             mediaId: media.id,
             mode: media.mode,
             encrypted: false,
@@ -368,7 +369,7 @@ export async function render(root, params) {
               load(true);
             }
           });
-          await log('info', 'playback', `开始流式播放：${media.fileName}`, {
+          await log('info', 'playback', `开始流式播放：${displayName}`, {
             mediaId: media.id,
             mode: media.mode,
             encrypted: false,
@@ -391,7 +392,7 @@ export async function render(root, params) {
       if (disposed) return;
       setProgress(100, '重组完成，正在启动播放器');
       mountPlayer(blob);
-      await log('info', 'playback', `开始播放：${media.fileName}`, {
+      await log('info', 'playback', `开始播放：${displayName}`, {
         mediaId: media.id,
         mode: media.mode,
         encrypted: media.encrypted,
@@ -401,7 +402,7 @@ export async function render(root, params) {
       });
     } catch (error) {
       if (disposed || controller.signal.aborted) return;
-      await log('warn', 'playback', `播放失败：${media.fileName} · ${error.message}`, { mediaId: media.id });
+      await log('warn', 'playback', `播放失败：${displayName} · ${error.message}`, { mediaId: media.id });
       const stage = root.querySelector('#playerStage');
       if (!stage) return;
       stage.innerHTML = `

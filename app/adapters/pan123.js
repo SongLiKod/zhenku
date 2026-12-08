@@ -26,7 +26,8 @@ export function parsePan123Key(key) {
   };
 }
 
-export function pan123FileName(key) {
+export function pan123FileName(key, meta = null) {
+  if (meta?.remoteName) return meta.remoteName;
   const { kind, index } = parsePan123Key(key);
   if (kind === 'manifest') return 'manifest.json';
   if (kind === 'poster') return 'poster.jpg';
@@ -312,7 +313,7 @@ export class Pan123Adapter {
     if (!folder) throw new Error('123 云盘媒体目录创建失败');
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const etag = md5Hex(bytes);
-    const filename = pan123FileName(key);
+    const filename = pan123FileName(key, meta);
     const created = await this.apiData('POST', '/upload/v2/file/create', {
       body: {
         parentFileID: Number(folder.fileId),
@@ -366,14 +367,14 @@ export class Pan123Adapter {
 
   async download(key, meta = null) {
     const { mediaId } = parsePan123Key(key);
-    const file = await this.findFile(mediaId, pan123FileName(key));
+    const file = await this.findFile(mediaId, pan123FileName(key, meta));
     if (!file) throw new Error(`123 云盘文件不存在：${key}`);
     return this.downloadUrl(await this.downloadInfo(file.fileId));
   }
 
   async stat(key, meta = null) {
     const { mediaId } = parsePan123Key(key);
-    const file = await this.findFile(mediaId, pan123FileName(key));
+    const file = await this.findFile(mediaId, pan123FileName(key, meta));
     if (!file) return null;
     return {
       key,
@@ -556,7 +557,8 @@ export class Pan123Adapter {
     const specs = [];
     let offset = 0;
     for (const segment of segments) {
-      const name = pan123FileName(`${this.id}::${media.id}::seg::${segment.index}`);
+      const name = segment.remoteName
+        || pan123FileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const file = byName.get(name);
       if (!file) throw new Error(`123 云盘分片不存在：${name}`);
       const start = offset;
