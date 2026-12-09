@@ -1467,8 +1467,8 @@ export class YikeCookieAdapter {
     return data.dlink;
   }
 
-  async buildStreamSpec(media) {
-    if (!media?.manifest || media.encrypted) return null;
+  async buildStreamSpec(media, options = {}) {
+    if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     await this.auth();
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);
     const headers = this.headers();
@@ -1552,7 +1552,17 @@ export class YikeCookieAdapter {
     for (const segment of segments) {
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
-      specs.push({ start, end, url: urlByIndex.get(segment.index), headers });
+      specs.push({
+        start,
+        end,
+        url: urlByIndex.get(segment.index),
+        headers,
+        ...(media.encrypted ? {
+          nonce: segment.nonce,
+          tag: segment.tag,
+          sha256: segment.sha256
+        } : {})
+      });
       offset = end;
     }
     return {

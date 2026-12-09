@@ -1,7 +1,8 @@
 import { on } from '../../bus.js';
 import { getMedia } from '../../services/media.js';
 import { assembleMedia, exportMedia, segmentIndexForTime, playbackScopes } from '../../services/playback.js';
-import { getCloudStreamUrl, clearCloudStreamUrl } from '../../services/cloud.js';
+import { getCloudStreamUrl, clearCloudStreamUrl, getEncryptedStreamSpec } from '../../services/cloud.js';
+import { getEncryptedStreamUrl, unregisterEncryptedStream } from '../../services/encrypted-stream.js';
 import { getBlob, segmentKey } from '../../db.js';
 import { getBackend } from '../../services/backends.js';
 import { securityState } from '../../services/security.js';
@@ -12,7 +13,8 @@ import { navigate, refreshRoute } from '../../ui/router.js';
 import {
   escapeHtml,
   formatBytes,
-  formatDuration
+  formatDuration,
+  mapLimit
 } from '../../utils.js';
 import { pageHead, toast } from '../../ui/components.js';
 import { enhanceVideoFullscreen, resetVideoFullscreen } from '../../ui/video-fullscreen.js';
@@ -37,25 +39,28 @@ function lockedView(media) {
  * 未加密素材的本地流式播放：只读取分片 Blob 句柄并按顺序组合成 Blob，
  * 不把所有字节一次性 arrayBuffer 进内存，浏览器可以边读边播。
  */
-async function buildLocalStreamBlob(media) {
+async function buildLocalStreamBlob(media, onProgress = () => {}) {
   const segments = [...(media.manifest?.segments || [])].sort((a, b) => a.index - b.index);
   if (!segments.length) return null;
   const scopes = playbackScopes(media);
-  const parts = [];
-  for (const segment of segments) {
-    let blob = null;
+  let done = 0;
+  const parts = await mapLimit(segments, 6, async (segment) => {
     for (const scope of scopes) {
+      let blob = null;
       try {
         blob = await getBlob(segmentKey(scope, media.id, segment.index));
       } catch {
         blob = null;
       }
-      if (blob) break;
+      if (!blob) continue;
+      if (segment.sizeBytes && blob.size !== Number(segment.sizeBytes)) continue;
+      done++;
+      onProgress(done, segments.length);
+      return blob;
     }
-    if (!blob) return null;
-    if (segment.sizeBytes && blob.size !== Number(segment.sizeBytes)) return null;
-    parts.push(blob);
-  }
+    return null;
+  });
+  if (parts.some((part) => !part)) return null;
   return new Blob(parts, { type: media.mime || 'application/octet-stream' });
 }
 
@@ -168,7 +173,7 @@ export async function render(root, params) {
         <div class="player-meta-bar">
           <div>
             <div class="player-title">${escapeHtml(displayName)}</div>
-            <div class="player-sub" id="playerSegmentInfo">${media.encrypted ? '解密后仅在内存中重组，不落明文缓存' : '按索引顺序读取分片并流式重组'}</div>
+            <div class="player-sub" id="playerSegmentInfo">${media.encrypted ? '加密流按需解密，不落明文缓存' : '按索引顺序读取分片并流式重组'}</div>
           </div>
           <div class="player-actions">
             <button class="btn sm" id="exportFromPlayer">${icon('download', 13)}导出原文件</button>
@@ -177,9 +182,10 @@ export async function render(root, params) {
         </div>
         ${timeline}
         <div class="info-box player-note">${icon('info', 16)}<div>
-          未加密视频 / 音频会优先使用虚拟 Range 流或本地 Blob 流，边加载边播放；加密素材受分片级认证限制，仍需逐片解密后重组。
-          ${media.mode === 'hls' ? '模式 B 使用 HLS 风格索引；未加密时支持边加载边播放，加密时需先完成逐片解密。' : '播放与 seek 由流式读取或重组后的原始字节流提供。'}
+          未加密视频 / 音频会优先使用虚拟 Range 流或本地 Blob 流，边加载边播放。加密素材在支持 Service Worker 的客户端中会按 Range 按需解密，只读取当前播放 / seek 覆盖的分片，不需要等 200 片全部完成。
+          ${media.mode === 'hls' ? '模式 B 的 index.m3u8 是 HLS 风格索引；播放仍通过应用内 Range 流完成。' : '播放与 seek 由流式读取或按需解密的原始字节流提供。'}
           ${media.sizeBytes > 256 * 1024 * 1024 ? ' 该文件较大，建议在桌面端处理以避免浏览器内存压力。' : ''}
+          ${media.encrypted ? ' 如果当前客户端不支持 Service Worker，播放器会自动回退到逐片解密重组；此时 3GB 级加密视频仍会较慢。' : ''}
         </div></div>
       `}
     </div>
@@ -197,6 +203,7 @@ export async function render(root, params) {
 
   const controller = new AbortController();
   let blobUrl = null;
+  let encryptedStreamUrl = null;
   let playerEl = null;
   let disposed = false;
   let pips = [];
@@ -313,7 +320,7 @@ export async function render(root, params) {
     const info = root.querySelector('#playerSegmentInfo');
     if (info) {
       info.textContent = streaming
-        ? `边加载边播放 · ${segments.length} 片${media.encrypted ? '' : ' · 未加密流'}`
+        ? `边加载边播放 · ${segments.length} 片${media.encrypted ? ' · 加密流（按需解密）' : ' · 未加密流'}`
         : `${media.encrypted ? '已逐片解密并校验' : '已按索引重组'} · ${segments.length} 片 · ${formatBytes(size)}`;
     }
     playerEl.play().catch(() => {
@@ -328,6 +335,7 @@ export async function render(root, params) {
   }
 
   function mountStream(url, options = {}) {
+    if (media.encrypted) encryptedStreamUrl = url;
     mountMedia(url, { ...options, streaming: true });
   }
 
@@ -337,28 +345,41 @@ export async function render(root, params) {
       // 未加密视频/音频优先边加载边播放：
       // 1) 有本地分片时用 Blob 句柄组合；2) 有云端副本时使用虚拟 Range 流。
       // 流式播放失败时自动回退到 assembleMedia 完整重组一次。
-      if (!forceAssemble && !media.encrypted && !isImage) {
-        setProgress(5, '正在准备本地流式播放…');
-        const localBlob = await buildLocalStreamBlob(media);
+      // 加密素材：交给 Service Worker 做“按 Range 解密”的虚拟流。
+      // 只解密当前播放/seek 覆盖的分片，不在页面内存里重组 3GB 全文件。
+      if (!forceAssemble && media.encrypted && !isImage) {
+        setProgress(4, '正在建立加密流式播放…');
+        const encryptedSpec = await getEncryptedStreamSpec(media).catch(() => null);
+        const encryptedUrl = await getEncryptedStreamUrl(media, {
+          spec: encryptedSpec,
+          localScopes: playbackScopes(media)
+        }).catch(() => null);
         if (disposed) return;
-        if (localBlob) {
-          setProgress(100, '本地分片按需读取');
-          mountPlayer(localBlob, {
-            streaming: true,
-            onError: () => load(true)
+        if (encryptedUrl) {
+          setProgress(100, '已连接加密流式播放');
+          mountStream(encryptedUrl, {
+            onError: () => {
+              unregisterEncryptedStream(encryptedStreamUrl);
+              encryptedStreamUrl = null;
+              load(true);
+            }
           });
-          await log('info', 'playback', `开始本地流式播放：${displayName}`, {
+          await log('info', 'playback', `开始加密流式播放：${displayName}`, {
             mediaId: media.id,
             mode: media.mode,
-            encrypted: false,
+            encrypted: true,
             segments: segments.length,
-            sizeBytes: localBlob.size,
+            sizeBytes: media.sizeBytes,
             loadMs: Math.round(performance.now() - startedAt),
-            streaming: 'local-blob'
+            streaming: 'encrypted-sw'
           });
           return;
         }
-        setProgress(8, '正在建立云端流式播放…');
+      }
+
+      if (!forceAssemble && !media.encrypted && !isImage) {
+        // 已上传素材优先建立云端 Range 流：只登记分片地址，不下载任何分片。
+        setProgress(4, '正在建立云端流式播放…');
         const streamUrl = await getCloudStreamUrl(media).catch(() => null);
         if (disposed) return;
         if (streamUrl) {
@@ -377,6 +398,30 @@ export async function render(root, params) {
             sizeBytes: media.sizeBytes,
             loadMs: Math.round(performance.now() - startedAt),
             streaming: 'range'
+          });
+          return;
+        }
+
+        // 本地素材：只读取分片 Blob 句柄并按需组合，不把全部字节读进内存。
+        setProgress(8, '正在准备本地流式播放…');
+        const localBlob = await buildLocalStreamBlob(media, (done, total) => {
+          setProgress(8 + (done / Math.max(1, total)) * 82, `准备本地流 ${done}/${total}`);
+        });
+        if (disposed) return;
+        if (localBlob) {
+          setProgress(100, '本地分片按需读取');
+          mountPlayer(localBlob, {
+            streaming: true,
+            onError: () => load(true)
+          });
+          await log('info', 'playback', `开始本地流式播放：${displayName}`, {
+            mediaId: media.id,
+            mode: media.mode,
+            encrypted: false,
+            segments: segments.length,
+            sizeBytes: localBlob.size,
+            loadMs: Math.round(performance.now() - startedAt),
+            streaming: 'local-blob'
           });
           return;
         }
@@ -460,6 +505,7 @@ export async function render(root, params) {
   return () => {
     disposed = true;
     controller.abort();
+    if (encryptedStreamUrl) unregisterEncryptedStream(encryptedStreamUrl);
     document.removeEventListener('keydown', onKey);
     offSecurity();
     resetVideoFullscreen();

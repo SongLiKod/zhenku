@@ -716,8 +716,8 @@ export class WebdavAdapter {
     return this.downloadUrl(item.rawUrl);
   }
 
-  async buildStreamSpec(media) {
-    if (!media?.manifest || media.encrypted) return null;
+  async buildStreamSpec(media, options = {}) {
+    if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);
     const headers = this.headers();
     const specs = [];
@@ -732,7 +732,17 @@ export class WebdavAdapter {
       });
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
-      specs.push({ start, end, url, headers });
+      specs.push({
+        start,
+        end,
+        url,
+        headers,
+        ...(media.encrypted ? {
+          nonce: segment.nonce,
+          tag: segment.tag,
+          sha256: segment.sha256
+        } : {})
+      });
       offset = end;
     }
     return {

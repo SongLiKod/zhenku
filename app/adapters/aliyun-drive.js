@@ -1,6 +1,6 @@
 import { buildCloudMedia, buildRawCloudMedia, isMediaFileName } from '../core/cloud-media.js';
 import { validateManifest } from '../core/manifest.js';
-import { ensureFileExtension, sleep } from '../utils.js';
+import { ensureFileExtension, mapLimit, sleep } from '../utils.js';
 import { ensureOAuthToken, invalidateOAuthToken } from '../services/oauth-tokens.js';
 import { decodeJson, remoteRequest } from './remote-http.js';
 import {
@@ -518,25 +518,35 @@ export class AliyunDriveAdapter {
     return { name };
   }
 
-  async buildStreamSpec(media) {
-    if (!media?.manifest || media.encrypted) return null;
+  async buildStreamSpec(media, options = {}) {
+    if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const { folder } = await this.resolveMediaFolder(media.id);
     if (!folder) return null;
     const files = await this.listFolder(folder.file_id);
     const byName = new Map(files.map((entry) => [entry.name, entry]));
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);
-    const specs = [];
     let offset = 0;
-    for (const segment of segments) {
+    const planned = segments.map((segment) => {
       const name = segment.remoteName
         || aliyunFileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const file = byName.get(name);
       if (!file) throw new Error(`阿里云盘分片不存在：${name}`);
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
-      specs.push({ start, end, url: await this.downloadInfo(file.file_id), headers: {} });
       offset = end;
-    }
+      return { file, segment, start, end };
+    });
+    const specs = await mapLimit(planned, 6, async (entry) => ({
+      start: entry.start,
+      end: entry.end,
+      url: await this.downloadInfo(entry.file.file_id),
+      headers: {},
+      ...(media.encrypted ? {
+        nonce: entry.segment.nonce,
+        tag: entry.segment.tag,
+        sha256: entry.segment.sha256
+      } : {})
+    }));
     return {
       size: offset || media.sizeBytes,
       contentType: media.mime || 'application/octet-stream',

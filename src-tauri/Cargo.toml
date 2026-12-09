@@ -1,6 +1,6 @@
 [package]
 name = "zhenku-desktop"
-version = "0.1.20"
+version = "0.1.22"
 description = "帧库 Tauri 桌面端"
 authors = ["zhenku"]
 edition = "2021"

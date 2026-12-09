@@ -37,7 +37,7 @@ npm test
 
 ```json
 {
-  "version": "0.1.20",
+  "version": "0.1.22",
   "build": "2026-12-05 14:47"
 }
 ```
@@ -47,7 +47,7 @@ npm test
 也可以一步修改 `version.json`：
 
 ```bash
-npm run version:bump -- 0.1.20 "2026-12-08 22:03"
+npm run version:bump -- 0.1.22 "2026-12-09 00:26"
 ```
 
 `npm test` 会校验 `version.json` 与所有派生位置一致。
@@ -75,7 +75,7 @@ npm run desktop:build     # 生成便携版 exe（不打包安装器）
 移动端复用同一套 Web UI + Rust 原生能力，通过 Tauri 2 Mobile 打包：
 
 - **Android APK 已生成**：
-  `release/android/Zhenku-0.1.20-android.apk`
+  `release/android/Zhenku-0.1.22-android.apk`
 - release 构建，仅包含 `arm64-v8a`，适合大多数现代 Android 手机；使用 Android debug keystore 签名，仅用于测试。
 - 构建命令（Windows + Android SDK/NDK）：
 
@@ -136,7 +136,7 @@ base64 -w0 zhenku-release.keystore > keystore.base64.txt
 
 - 媒体库顶部可切换 **本机库 / 云端库**，并选择 WebDAV 或一刻相册后端。
 - 只读取云端索引和文件列表，**不写入本地 IndexedDB、不预下载分片**。
-- 支持云端在线预览 / 播放：未加密素材通过本地虚拟 Range 流按需拉取分片，**点开即可起播并支持拖动进度条**；加密素材仍在内存中解密重组。
+- 支持云端在线预览 / 播放：未加密素材通过本地虚拟 Range 流按需拉取分片；加密素材在支持 Service Worker 的客户端中通过“按 Range 解密流”按需解密分片，**点开即可起播并支持拖动进度条**，不需要等待全部分片。
 - 只有点击 **“下载到本地”** 才会把完整文件保存到系统；不会自动生成本地媒体记录。
 - 云端库每个媒体卡片/列表右侧有 **“⋯”操作菜单**：下载到本地、修改名称、删除云端文件。
   - 修改名称只更新索引中的显示名，不会重新编码；一刻相册会同时重命名对应相册；
@@ -177,10 +177,10 @@ base64 -w0 zhenku-release.keystore > keystore.base64.txt
 ### 播放与导出
 
 - **快速在线播放（未加密素材）**：云端库点击视频 / 音频 / 图片时，应用会把分片清单注册为一个本地虚拟 Range 流；播放器只请求当前需要的字节范围，服务端再按需拉取对应分片，因此无需等待整个文件下载完成即可起播，并支持拖动进度条（seek）。
-- **渐进播放（未加密视频 / 音频）**：本机媒体库播放时优先用分片 Blob 句柄组合成本地流，有云端副本时改用虚拟 Range 流，不再等全部分片读取完成才开始播放；HLS 模式 B 的未加密素材同样适用。加密素材受分片级认证限制，仍需逐片解密后重组。
+- **渐进播放（加密 / 未加密）**：未加密素材优先用分片 Blob 句柄或虚拟 Range 流；加密素材由 Service Worker 提供虚拟 Range 流，按播放 / seek 覆盖的分片逐个解密、校验并转发，只缓存少量明文分片，不再把 3GB 全文件重组到内存。HLS 模式 B 同样适用。不支持 Service Worker 的旧环境会自动回退到逐片解密重组。
 - **视频全屏**：视频右上角提供全屏按钮，优先调用原生 Fullscreen API；在 Tauri Android WebView / 应用内浏览器不支持原生全屏时，自动切换为页面内全屏并显示“退出全屏”。双击视频也可以切换。
 - **图片全屏**：图片预览右上角提供“全屏”按钮，也可以直接点击图片打开全屏灯箱；灯箱内双击可切换适应屏幕 / 原始尺寸，点右上角或按 Esc 关闭。
-- **加密素材**：按顺序读取分片，先解密，再校验 SHA-256，最后在内存中重组为 Blob；受算法限制无法在服务端按字节范围解密，因此仍为整段加载 + 进度提示。
+- **加密素材**：支持两种路径。支持 Service Worker 时使用虚拟 Range 流：播放器请求某个字节范围，Service Worker 只读取覆盖的分片，逐片解密、校验 SHA-256 后转发，并限制明文缓存（约 6 片 / 128MB）；不支持 Service Worker 时回退到逐片解密重组。密钥只存在于页面和 Service Worker 内存，不写入磁盘。
 - 导出时还原原始字节，文件名与格式保持不变。
 - 解密后的密文分片可进入缓存，缓存只保存密文，不保存明文；缓存上限 0–10240 MB（0 表示不缓存，默认 200 MB）。
 - 桌面端 / 移动端由 Rust 内置的 `tiny_http` 提供 `127.0.0.1` Range 流；Web 端由 `scripts/serve.mjs` 提供 `/api/stream/*` 同源 Range 流。
@@ -201,7 +201,7 @@ base64 -w0 zhenku-release.keystore > keystore.base64.txt
 - 加密 AAD 绑定 `mediaId` 与分片序号 / 缩略图，防止分片互换或跨素材拼接。
 - **云端凭据加密存储**：一刻相册 Cookie、WebDAV 密码 / 令牌使用浏览器生成的不可导出 AES-GCM 设备密钥加密后写入 IndexedDB；运行时在内存中解密。浏览器不支持 WebCrypto 时会回退明文并记录警告；清除应用数据会同时丢失设备密钥，需要重新填写云端凭据。
 - **加密素材名称与封面保护**：加密素材上传的 manifest 不写源文件名明文，源文件名使用主密钥加密后放在 `privateMeta`；锁定状态下媒体库、详情页、播放器只显示 `enc_<随机标识>.bin`，封面显示锁定占位，索引 JSON 也会脱敏。输入密码解锁后才还原源文件名和原封面。
-- **随机分片文件名**：新导入的素材为每个分片生成随机十六进制文件名，并记录在 manifest 的 `remoteName`；WebDAV / OneDrive / Google Drive / 123 云盘 / 阿里云盘 / 百度网盘会按该名称上传，不再使用固定的 `seg_0000.bin` 序列。
+- **随机分片文件名**：新导入的素材为每个分片生成随机十六进制文件名，并记录在 manifest 的 `remoteName`；WebDAV / OneDrive / Google Drive / 123 云盘 / 阿里云盘 / 百度网盘会按该名称上传，不再使用固定的 `seg_0000.bin` 序列。旧版本 manifest 没有 `remoteName` / `privateMeta` 时自动回退旧的确定性分片名和 `source.fileName`，已有加密 / 未加密素材无需重新上传即可继续播放。
 
 ### 设置
 
@@ -219,6 +219,7 @@ base64 -w0 zhenku-release.keystore > keystore.base64.txt
 
 ```text
 index.html                 应用外壳
+sw.js                      Service Worker：加密素材按 Range 解密流
 styles.css                 设计系统与响应式布局
 app/
   main.js                  启动、路由、全局事件、自动锁定
@@ -251,7 +252,9 @@ tests/                     Node 测试
 
 - 浏览器不能调用 FFmpeg，因此模式 B 是“字节无损分片 + HLS 风格索引”，不是真正的 TS 封装 / HLS 转码。真正的 FFmpeg 切片属于桌面 / 移动原生端。
 - Web 端只能按容器与 MIME 预检模式 B 适用性，无法读取真实视频编码、帧率与关键帧间隔；模式 B 会在设置的分片上限内按 `hlsDuration` 近似控制单片时长，但不会保证关键帧对齐。
-- 未加密素材通过本地虚拟 Range 流边下边播，点开即可起播并支持 seek；加密素材仍需全部分片读入内存后解密重组，超大文件受设备内存限制。分片拉取失败会自动重试 3 次。
+- 未加密素材优先建立云端 Range 流（只登记分片地址，不下载分片），本地素材则按需读取分片 Blob 句柄；视频只拉取当前播放 / seek 需要的字节，不会等 200 片全部加载完成。分片地址解析并发进行，本地分片读取也限制并发。
+- 加密素材在支持 Service Worker 的浏览器 / Tauri WebView 中同样支持按 Range 解密流：只读取当前播放 / seek 覆盖的分片，并缓存少量明文分片；不支持 Service Worker 的旧环境会回退到逐片解密重组。云端分片由页面通过桌面原生 HTTP / Web 同源代理代取，不把密钥写到服务端。
+- 模式 B 的 `index.m3u8` 是 HLS 风格索引 / 导出文件，分片是字节无损块而不是 FFmpeg 封装的 MPEG-TS；播放仍通过应用内的虚拟 Range 流完成，不依赖外部 HLS 播放器。
 - 本机后端是浏览器 IndexedDB 沙盒，清理站点数据会丢失；跨设备请使用真实云端适配器。
 - 一刻相册官方没有面向个人开发者的公开 API；演示模式只复用本地存储。桌面端的 Cookie 模式使用用户自己的网页登录 Cookie 调用非官方私有接口，可能随官方改版失效，也可能违反服务条款并触发账号风控，请自行评估后再用于非重要账号。
 - WebDAV 在纯浏览器端受 CORS 限制；桌面端走 Rust 原生网络层，不受浏览器 CORS 限制。WebDAV 凭据保存在本机 IndexedDB。

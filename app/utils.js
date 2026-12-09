@@ -71,6 +71,24 @@ export function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
+/** 并发受限的 map；保持结果顺序，适合批量解析流地址 / 读取分片。 */
+export async function mapLimit(list, limit, fn) {
+  const items = Array.isArray(list) ? list : [];
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(Number(limit) || 1, items.length || 1)) },
+    async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        results[index] = await fn(items[index], index);
+      }
+    }
+  );
+  await Promise.all(workers);
+  return results;
+}
+
 export function debounce(fn, wait = 220) {
   let timer = 0;
   return function debounced(...args) {

@@ -495,8 +495,8 @@ export class GoogleDriveAdapter {
     return { name };
   }
 
-  async buildStreamSpec(media) {
-    if (!media?.manifest || media.encrypted) return null;
+  async buildStreamSpec(media, options = {}) {
+    if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const accessToken = await this.token();
     const headers = { authorization: `Bearer ${accessToken}` };
     const { folder } = await this.resolveMediaFolder(media.id);
@@ -513,7 +513,17 @@ export class GoogleDriveAdapter {
       if (!file) throw new Error(`Google Drive 分片不存在：${name}`);
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
-      specs.push({ start, end, url: googleDriveContentUrl(file.id), headers });
+      specs.push({
+        start,
+        end,
+        url: googleDriveContentUrl(file.id),
+        headers,
+        ...(media.encrypted ? {
+          nonce: segment.nonce,
+          tag: segment.tag,
+          sha256: segment.sha256
+        } : {})
+      });
       offset = end;
     }
     return {

@@ -1,7 +1,7 @@
 import { buildCloudMedia, buildRawCloudMedia, isMediaFileName } from '../core/cloud-media.js';
 import { validateManifest } from '../core/manifest.js';
 import { md5Hex } from '../crypto/md5.js';
-import { ensureFileExtension, sleep } from '../utils.js';
+import { ensureFileExtension, mapLimit, sleep } from '../utils.js';
 import { decodeJson, remoteRequest } from './remote-http.js';
 
 const API_BASE = 'https://open-api.123pan.com';
@@ -547,25 +547,36 @@ export class Pan123Adapter {
     return { name };
   }
 
-  async buildStreamSpec(media) {
-    if (!media?.manifest || media.encrypted) return null;
+  async buildStreamSpec(media, options = {}) {
+    if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const { folder } = await this.resolveMediaFolder(media.id);
     if (!folder) return null;
     const files = await this.listFolder(Number(folder.fileId));
     const byName = new Map(files.map((entry) => [entry.filename, entry]));
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);
-    const specs = [];
     let offset = 0;
-    for (const segment of segments) {
+    const planned = segments.map((segment) => {
       const name = segment.remoteName
         || pan123FileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const file = byName.get(name);
       if (!file) throw new Error(`123 云盘分片不存在：${name}`);
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
-      specs.push({ start, end, url: await this.downloadInfo(file.fileId), headers: {} });
       offset = end;
-    }
+      return { file, segment, start, end };
+    });
+    // 200 片时逐片串行请求签名地址会非常慢；并发解析，但仍只登记地址，不下载分片。
+    const specs = await mapLimit(planned, 6, async (entry) => ({
+      start: entry.start,
+      end: entry.end,
+      url: await this.downloadInfo(entry.file.fileId),
+      headers: {},
+      ...(media.encrypted ? {
+        nonce: entry.segment.nonce,
+        tag: entry.segment.tag,
+        sha256: entry.segment.sha256
+      } : {})
+    }));
     return {
       size: offset || media.sizeBytes,
       contentType: media.mime || 'application/octet-stream',

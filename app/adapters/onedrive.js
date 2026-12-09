@@ -505,8 +505,8 @@ export class OneDriveAdapter {
     return { name };
   }
 
-  async buildStreamSpec(media) {
-    if (!media?.manifest || media.encrypted) return null;
+  async buildStreamSpec(media, options = {}) {
+    if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const accessToken = await this.token();
     const headers = { authorization: `Bearer ${accessToken}` };
     const folder = this.mediaPath(media.id);
@@ -518,7 +518,17 @@ export class OneDriveAdapter {
         || oneDriveFileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
-      specs.push({ start, end, url: oneDriveContentUrl(`${folder}/${fileName}`), headers });
+      specs.push({
+        start,
+        end,
+        url: oneDriveContentUrl(`${folder}/${fileName}`),
+        headers,
+        ...(media.encrypted ? {
+          nonce: segment.nonce,
+          tag: segment.tag,
+          sha256: segment.sha256
+        } : {})
+      });
       offset = end;
     }
     return {
