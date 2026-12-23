@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mapLimit } from '../app/utils.js';
 import { buildSegmentTable, segmentIndexAtOffset } from '../app/services/segment-loader.js';
+import { isMpegTsBytes, shouldProbeTs } from '../app/services/ts-mse-player.js';
 import { WebdavAdapter } from '../app/adapters/webdav.js';
 
 test('mapLimit preserves order and caps concurrency', async () => {
@@ -39,6 +40,39 @@ test('buildSegmentTable builds byte offsets and maps range offsets to segments',
   assert.equal(segmentIndexAtOffset(table, 599), 2);
   assert.equal(segmentIndexAtOffset(table, 9999), 2);
   assert.equal(segmentIndexAtOffset({ offsets: [], size: 0 }, 10), 0);
+});
+
+test('MPEG-TS sniffing distinguishes TS content from real MP4 even when extension is .mp4', () => {
+  const ts = new Uint8Array(188 * 2);
+  ts[0] = 0x47;
+  ts[188] = 0x47;
+  const mp4 = new Uint8Array([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70]);
+  assert.equal(isMpegTsBytes(ts), true);
+  assert.equal(isMpegTsBytes(mp4), false);
+
+  const renamedTs = {
+    kind: 'video',
+    fileName: '气质xxx.mp4',
+    mime: 'video/mp4',
+    durationSec: 0,
+    manifest: {
+      source: { container: 'MP4', mime: 'video/mp4', probeNote: '浏览器无法解析该媒体格式' },
+      segments: [{ index: 0, startSec: 0, endSec: 0, sizeBytes: 10 }]
+    }
+  };
+  assert.equal(shouldProbeTs(renamedTs), true);
+
+  const realMp4 = {
+    kind: 'video',
+    fileName: 'ok.mp4',
+    mime: 'video/mp4',
+    durationSec: 22.568,
+    manifest: {
+      source: { container: 'MP4', mime: 'video/mp4', probeNote: null },
+      segments: [{ index: 0, startSec: 0, endSec: 22.568, sizeBytes: 10 }]
+    }
+  };
+  assert.equal(shouldProbeTs(realMp4), false);
 });
 
 test('WebDAV lazy stream resolver resolves only the requested legacy or random segment', async () => {

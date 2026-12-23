@@ -5,6 +5,7 @@ import { getCloudStreamUrl, clearCloudStreamUrl } from '../../services/cloud.js'
 import { getEncryptedStreamUrl, unregisterEncryptedStream } from '../../services/encrypted-stream.js';
 import { getNativeEncryptedStreamUrl } from '../../services/native-stream.js';
 import { createSegmentLoader } from '../../services/segment-loader.js';
+import { detectTsPlayback, createTsMsePlayer } from '../../services/ts-mse-player.js';
 import { isDesktop } from '../../desktop.js';
 import { getBlob, segmentKey } from '../../db.js';
 import { getBackend } from '../../services/backends.js';
@@ -209,6 +210,7 @@ export async function render(root, params) {
   let encryptedStreamUrl = null;
   let encryptedSegmentLoader = null;
   let nativeStreamHandle = null;
+  let tsPlayerHandle = null;
   let playerEl = null;
   let disposed = false;
   let pips = [];
@@ -224,6 +226,11 @@ export async function render(root, params) {
       const handle = nativeStreamHandle;
       nativeStreamHandle = null;
       await handle.close().catch(() => {});
+    }
+    if (tsPlayerHandle) {
+      const handle = tsPlayerHandle;
+      tsPlayerHandle = null;
+      handle.destroy();
     }
   }
 
@@ -306,35 +313,7 @@ export async function render(root, params) {
     });
     stage.appendChild(playerEl);
     if (!isAudio) enhanceVideoFullscreen(playerEl);
-
-    pips = [...root.querySelectorAll('[data-seg]')];
-    pips.forEach((pip, index) => {
-      pip.addEventListener('click', () => {
-        if (!playerEl) return;
-        const segment = segments[index];
-        let target = Number(segment.startSec) || 0;
-        if (!target && Number.isFinite(playerEl.duration) && playerEl.duration > 0) {
-          target = (index / Math.max(1, segments.length)) * playerEl.duration;
-        }
-        try {
-          playerEl.currentTime = target;
-          if (playerEl.paused) playerEl.play().catch(() => {});
-        } catch {
-          /* ignore */
-        }
-      });
-    });
-
-    playerEl.addEventListener('timeupdate', () => {
-      lastTime = playerEl.currentTime || 0;
-      updateTimeline(lastTime);
-    });
-    playerEl.addEventListener('loadedmetadata', () => {
-      updateTimeline(playerEl.currentTime || 0);
-    });
-    playerEl.addEventListener('ended', () => {
-      updateTimeline(playerEl.duration || media.durationSec || 0);
-    });
+    bindTimelineEvents(playerEl);
 
     const info = root.querySelector('#playerSegmentInfo');
     if (info) {
@@ -356,6 +335,85 @@ export async function render(root, params) {
   function mountStream(url, options = {}) {
     if (media.encrypted && String(url).startsWith('/__zhenku-encrypted/')) encryptedStreamUrl = url;
     mountMedia(url, { ...options, streaming: true });
+  }
+
+  function bindTimelineEvents(element) {
+    pips = [...root.querySelectorAll('[data-seg]')];
+    pips.forEach((pip, index) => {
+      pip.addEventListener('click', () => {
+        if (!element) return;
+        const segment = segments[index];
+        let target = Number(segment.startSec) || 0;
+        if (!target && Number.isFinite(element.duration) && element.duration > 0) {
+          target = (index / Math.max(1, segments.length)) * element.duration;
+        }
+        try {
+          element.currentTime = target;
+          if (element.paused) element.play().catch(() => {});
+        } catch {
+          /* ignore */
+        }
+      });
+    });
+
+    element.addEventListener('timeupdate', () => {
+      lastTime = element.currentTime || 0;
+      updateTimeline(lastTime);
+    });
+    element.addEventListener('loadedmetadata', () => {
+      updateTimeline(element.currentTime || 0);
+    });
+    element.addEventListener('ended', () => {
+      updateTimeline(element.duration || media.durationSec || 0);
+    });
+  }
+
+  async function mountTsMse(tsInfo) {
+    if (disposed) return;
+    const stage = root.querySelector('#playerStage');
+    if (!stage) return;
+    stage.innerHTML = '';
+    playerEl = document.createElement('video');
+    playerEl.controls = true;
+    playerEl.playsInline = true;
+    playerEl.preload = 'auto';
+    playerEl.style.background = '#000';
+    stage.appendChild(playerEl);
+    enhanceVideoFullscreen(playerEl);
+    bindTimelineEvents(playerEl);
+    playerEl.addEventListener('error', () => {
+      if (disposed || tsPlayerHandle?.destroyed) return;
+      const code = playerEl.error?.code || '未知';
+      showStageError(`MPEG-TS 播放失败（错误 ${code}）`, '当前浏览器可能不支持该视频编码，或分片数据损坏。');
+    });
+    const info = root.querySelector('#playerSegmentInfo');
+    if (info) {
+      info.textContent = `MPEG-TS 转封装流式播放 · ${segments.length} 片${media.encrypted ? ' · 按需解密' : ''}`;
+    }
+    tsPlayerHandle = createTsMsePlayer({
+      video: playerEl,
+      loader: encryptedSegmentLoader,
+      media,
+      probe: tsInfo.probe,
+      firstSegment: tsInfo.firstSegment,
+      onProgress: (event) => {
+        if (disposed) return;
+        const infoEl = root.querySelector('#playerSegmentInfo');
+        if (!infoEl) return;
+        if (event.phase === 'loading') {
+          infoEl.textContent = `按需解密并转封装分片 ${event.index + 1}/${event.total}…`;
+        } else {
+          infoEl.textContent = `已转封装分片 ${event.index + 1}/${event.total} · 边播边取`;
+        }
+      },
+      onError: (error) => {
+        if (disposed) return;
+        const message = error?.message || 'MPEG-TS 转封装播放失败';
+        showStageError(message);
+        toast(message, { type: 'err', title: '播放失败' });
+      }
+    });
+    await tsPlayerHandle.start();
   }
 
   function showStageError(message, detail = '') {
@@ -404,6 +462,25 @@ export async function render(root, params) {
                 }
               }
             });
+          }
+          const tsInfo = await detectTsPlayback(encryptedSegmentLoader, media).catch(() => ({ isTs: false }));
+          if (tsInfo.isTs) {
+            if (disposed) {
+              await releaseEncryptedStream();
+              return;
+            }
+            setProgress(100, '已连接 MPEG-TS 流式转封装');
+            await mountTsMse(tsInfo);
+            await log('info', 'playback', `开始 TS 转封装流式播放：${displayName}`, {
+              mediaId: media.id,
+              mode: media.mode,
+              encrypted: true,
+              segments: segments.length,
+              sizeBytes: media.sizeBytes,
+              loadMs: Math.round(performance.now() - startedAt),
+              streaming: 'ts-mse'
+            });
+            return;
           }
           if (isDesktop()) {
             const handle = await getNativeEncryptedStreamUrl(encryptedSegmentLoader, media).catch(() => null);

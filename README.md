@@ -75,7 +75,7 @@ npm run desktop:build     # 生成便携版 exe（不打包安装器）
 移动端复用同一套 Web UI + Rust 原生能力，通过 Tauri 2 Mobile 打包：
 
 - **Android APK 已生成**：
-  `release/android/Zhenku-0.1.23-android.apk`
+  `release/android/Zhenku-0.1.24-android.apk`
 - release 构建，仅包含 `arm64-v8a`，适合大多数现代 Android 手机；使用 Android debug keystore 签名，仅用于测试。
 - 构建命令（Windows + Android SDK/NDK）：
 
@@ -178,6 +178,7 @@ base64 -w0 zhenku-release.keystore > keystore.base64.txt
 
 - **快速在线播放（未加密素材）**：云端库点击视频 / 音频 / 图片时，应用会把分片清单注册为一个本地虚拟 Range 流；播放器只请求当前需要的字节范围，服务端再按需拉取对应分片，因此无需等待整个文件下载完成即可起播，并支持拖动进度条（seek）。
 - **渐进播放（加密 / 未加密）**：未加密素材优先用分片 Blob 句柄或虚拟 Range 流；加密素材在 Web 端由 Service Worker 提供虚拟 Range 流，在桌面 / 移动端由 Rust 本地按需解密流提供；播放器只请求当前播放 / seek 覆盖到的分片，远端签名地址也按需惰性解析，逐片解密、校验并转发，只缓存少量明文分片（默认 3 片），不再把 3GB 全文件重组到内存。HLS 模式 B 同样适用。旧版 manifest / 旧分片命名无需重新上传即可继续播放。
+- **MPEG-TS 视频播放与封面**：部分 `.ts` 视频以及实际是 TS 内容但扩展名为 `.mp4` 的视频，浏览器 `<video>` 原生无法解码，上传时也无法直接截帧。应用会嗅探首片内容（真实 MP4 不会额外预读），检测到 MPEG-TS 后使用内置的 `mux.js`（`app/vendor/mux.min.js`，Apache-2.0）按需解密分片、对齐 188 字节 TS 包并转封装为 fMP4，再通过 MSE 边转封装边播放；新上传 TS 视频会转封装后截帧生成封面，历史上缺少封面的加密 TS 视频在解锁后也会按需生成临时封面。H.264/AAC 可直接播放，HEVC 等浏览器不支持的编码会给出明确提示。桌面端 / 移动端与 Web 端同样生效。
 - **视频全屏**：视频右上角提供全屏按钮，优先调用原生 Fullscreen API；在 Tauri Android WebView / 应用内浏览器不支持原生全屏时，自动切换为页面内全屏并显示“退出全屏”。双击视频也可以切换。
 - **图片全屏**：图片预览右上角提供“全屏”按钮，也可以直接点击图片打开全屏灯箱；灯箱内双击可切换适应屏幕 / 原始尺寸，点右上角或按 Esc 关闭。
 - **加密素材**：支持两种流式路径。Web 端使用虚拟 Range 流：播放器请求某个字节范围，Service Worker 只向页面索取覆盖的分片明文，逐片解密、校验 SHA-256 后转发，并限制明文缓存（3 片 / 48MB）；桌面 / 移动端由 Rust `127.0.0.1` 按需解密流提供，按 Range 请求逐片向页面取明文，支持并发请求与 seek（3 片 / 64MB）。两者都不支持的旧环境才回退到逐片解密重组。密钥只存在于页面内存，不写入磁盘。

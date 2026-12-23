@@ -69,6 +69,15 @@ function bindPort(state, port) {
 
 self.addEventListener('message', (event) => {
   const data = event.data || {};
+  if (data.type === 'claim-clients') {
+    event.waitUntil(
+      self.clients
+        .claim()
+        .then(() => event.ports?.[0]?.postMessage({ ok: true }))
+        .catch((error) => event.ports?.[0]?.postMessage({ ok: false, error: error?.message || String(error) }))
+    );
+    return;
+  }
   if (data.type === 'register-encrypted-stream') {
     const state = {
       id: String(data.id),

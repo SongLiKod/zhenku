@@ -30,7 +30,8 @@ async function ensureServiceWorker() {
     await navigator.serviceWorker.ready;
     let controller = navigator.serviceWorker.controller;
     // 首次加载或升级 SW 时等待 clients.claim()/controllerchange，避免直接回退到整片重组。
-    if (!controller || registration.installing || registration.waiting) {
+    // 硬刷新后 active SW 已存在但页面暂时不受控，此时无需空等 4 秒，直接请求 SW claim。
+    if (controller && (registration.installing || registration.waiting)) {
       await new Promise((resolve) => {
         let settled = false;
         const finish = () => {
@@ -42,10 +43,33 @@ async function ensureServiceWorker() {
         };
         const timer = setTimeout(finish, 4000);
         navigator.serviceWorker.addEventListener('controllerchange', finish);
-        if (!registration.installing && !registration.waiting && navigator.serviceWorker.controller) {
-          finish();
-        }
       });
+      controller = navigator.serviceWorker.controller;
+    }
+    if (!controller) {
+      // 硬刷新 / 首次打开时页面可能暂时不受 active SW 控制；请求 SW 主动 clients.claim()。
+      try {
+        const registration = await navigator.serviceWorker.ready;
+        const worker = registration.active || registration.waiting;
+        if (worker) {
+          const claimed = new Promise((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              navigator.serviceWorker.removeEventListener('controllerchange', finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 2000);
+            navigator.serviceWorker.addEventListener('controllerchange', finish);
+          });
+          worker.postMessage({ type: 'claim-clients' });
+          await claimed;
+        }
+      } catch {
+        /* ignore */
+      }
       controller = navigator.serviceWorker.controller;
     }
     if (!controller) throw new Error('Service Worker 尚未接管页面，无法流式播放');
