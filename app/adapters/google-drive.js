@@ -495,6 +495,44 @@ export class GoogleDriveAdapter {
     return { name };
   }
 
+  /** 惰性解析单个分片：目录列表只取一次，分片文件 id 按需查找。 */
+  async createStreamResolver(media) {
+    if (!media?.manifest) return null;
+    const proxyUrl = this.proxyUrl;
+    const segments = new Map((media.manifest.segments || []).map((segment) => [segment.index, segment]));
+    let prepared = null;
+    const prepare = async () => {
+      const accessToken = await this.token();
+      const headers = { authorization: `Bearer ${accessToken}` };
+      const { folder } = await this.resolveMediaFolder(media.id);
+      if (!folder) throw new Error('Google Drive 媒体目录不存在');
+      const files = await this.listChildren(folder.id);
+      return { headers, byName: new Map(files.map((entry) => [entry.name, entry])) };
+    };
+    return {
+      resolveSegment: async (index) => {
+        const segment = segments.get(index);
+        if (!segment) throw new Error(`Google Drive 分片 ${index} 不存在`);
+        if (!prepared) {
+          prepared = prepare().catch((error) => {
+            prepared = null;
+            throw error;
+          });
+        }
+        const context = await prepared;
+        const name = segment.remoteName
+          || googleDriveFileName(`${this.id}::${media.id}::seg::${segment.index}`);
+        const file = context.byName.get(name);
+        if (!file) throw new Error(`Google Drive 分片不存在：${name}`);
+        return {
+          url: googleDriveContentUrl(file.id),
+          headers: context.headers,
+          proxyUrl
+        };
+      }
+    };
+  }
+
   async buildStreamSpec(media, options = {}) {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const accessToken = await this.token();

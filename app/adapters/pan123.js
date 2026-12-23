@@ -547,6 +547,44 @@ export class Pan123Adapter {
     return { name };
   }
 
+  /** 惰性解析单个分片签名下载地址：只对实际播放到的分片请求 download_info。 */
+  async createStreamResolver(media) {
+    if (!media?.manifest) return null;
+    const proxyUrl = this.proxyUrl;
+    const segments = new Map((media.manifest.segments || []).map((segment) => [segment.index, segment]));
+    const urlCache = new Map();
+    let prepared = null;
+    const prepare = async () => {
+      const { folder } = await this.resolveMediaFolder(media.id);
+      if (!folder) throw new Error('123 云盘媒体目录不存在');
+      const files = await this.listFolder(Number(folder.fileId));
+      return new Map(files.map((entry) => [entry.filename, entry]));
+    };
+    return {
+      resolveSegment: async (index) => {
+        if (urlCache.has(index)) {
+          return { url: urlCache.get(index), headers: {}, proxyUrl };
+        }
+        const segment = segments.get(index);
+        if (!segment) throw new Error(`123 云盘分片 ${index} 不存在`);
+        if (!prepared) {
+          prepared = prepare().catch((error) => {
+            prepared = null;
+            throw error;
+          });
+        }
+        const byName = await prepared;
+        const name = segment.remoteName
+          || pan123FileName(`${this.id}::${media.id}::seg::${segment.index}`);
+        const file = byName.get(name);
+        if (!file) throw new Error(`123 云盘分片不存在：${name}`);
+        const url = await this.downloadInfo(file.fileId);
+        urlCache.set(index, url);
+        return { url, headers: {}, proxyUrl };
+      }
+    };
+  }
+
   async buildStreamSpec(media, options = {}) {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const { folder } = await this.resolveMediaFolder(media.id);

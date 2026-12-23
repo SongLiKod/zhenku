@@ -1467,6 +1467,49 @@ export class YikeCookieAdapter {
     return data.dlink;
   }
 
+  /**
+   * 惰性解析单个分片的 dlink：只对当前播放 / seek 覆盖到的分片调用下载接口，
+   * 避免 2GB / 数百片素材起播前并发请求几百个 dlink 被限流。
+   */
+  async createStreamResolver(media) {
+    if (!media?.manifest) return null;
+    await this.auth();
+    const headers = this.headers();
+    const proxyUrl = this.proxyUrl() || '/api/yike-proxy';
+    const segments = new Map((media.manifest.segments || []).map((segment) => [segment.index, segment]));
+    const urlCache = new Map();
+    return {
+      resolveSegment: async (index) => {
+        if (urlCache.has(index)) {
+          return { url: urlCache.get(index), headers, proxyUrl };
+        }
+        const segment = segments.get(index);
+        if (!segment) throw new Error(`一刻相册分片 ${index} 不存在`);
+        const key = `${this.id}::${media.id}::seg::${segment.index}`;
+        const entry = await this.findItem(key, {
+          fileName: media.fileName,
+          directoryName: media.directoryName || '',
+          mediaId: media.id,
+          manifestFsid: media.manifest?._manifestFsid || null,
+          remoteAlbumId: media.manifest?.remoteAlbum?.id || null,
+          remoteAlbumTitle: media.manifest?.remoteAlbum?.title || null,
+          expectedSize: Number(segment.sizeBytes) || null,
+          sha256: segment.sha256 || null,
+          encrypted: Boolean(media.encrypted),
+          skipList: Boolean(media.manifest?.remoteAlbum?.id)
+        });
+        if (!entry?.fsid) {
+          const hint = this.lastResolveError ? `（${this.lastResolveError}）` : '';
+          throw new Error(`云端分片 ${segment.index} 不存在${hint}`);
+        }
+        const url = entry.dlink || await this.dlinkByFsid(entry.fsid);
+        urlCache.set(index, url);
+        await this.saveMap();
+        return { url, headers, proxyUrl };
+      }
+    };
+  }
+
   async buildStreamSpec(media, options = {}) {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     await this.auth();

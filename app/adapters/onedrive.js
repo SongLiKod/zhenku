@@ -505,6 +505,29 @@ export class OneDriveAdapter {
     return { name };
   }
 
+  /** 惰性解析单个分片下载地址：起播时只解析第一个需要的分片。 */
+  async createStreamResolver(media) {
+    if (!media?.manifest) return null;
+    const accessToken = await this.token();
+    const headers = { authorization: `Bearer ${accessToken}` };
+    const folder = this.mediaPath(media.id);
+    const proxyUrl = this.proxyUrl;
+    const segments = new Map((media.manifest.segments || []).map((segment) => [segment.index, segment]));
+    return {
+      resolveSegment: async (index) => {
+        const segment = segments.get(index);
+        if (!segment) throw new Error(`OneDrive 分片 ${index} 不存在`);
+        const fileName = segment.remoteName
+          || oneDriveFileName(`${this.id}::${media.id}::seg::${segment.index}`);
+        return {
+          url: oneDriveContentUrl(`${folder}/${fileName}`),
+          headers,
+          proxyUrl
+        };
+      }
+    };
+  }
+
   async buildStreamSpec(media, options = {}) {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const accessToken = await this.token();
