@@ -1,6 +1,6 @@
 {
   "name": "zhenku",
-  "version": "0.1.25",
+  "version": "0.1.26",
   "private": true,
   "type": "module",
   "description": "帧库：跨端图片视频无损备份管理器（Web 客户端）",

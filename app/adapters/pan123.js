@@ -251,18 +251,22 @@ export class Pan123Adapter {
     return children.find((entry) => Number(entry.type) === FOLDER_TYPE && entry.filename === name) || null;
   }
 
-  async resolveMediaFolder(mediaId, { create = false } = {}) {
+  async resolveMediaFolder(mediaId, { create = false, folderName = '' } = {}) {
     const rootId = await this.ensureRoot();
-    const name = sanitizePan123Segment(mediaId);
-    let folder = await this.findFolder(rootId, name);
-    if (!folder && create) {
-      folder = { fileId: await this.createDirectory(name, rootId), filename: name, type: FOLDER_TYPE };
+    const legacy = sanitizePan123Segment(mediaId);
+    const preferred = folderName ? sanitizePan123Segment(folderName) : legacy;
+    let folder = await this.findFolder(rootId, preferred);
+    if (!folder && preferred !== legacy) {
+      folder = await this.findFolder(rootId, legacy);
     }
-    return { rootId, folder, name };
+    if (!folder && create) {
+      folder = { fileId: await this.createDirectory(preferred, rootId), filename: preferred, type: FOLDER_TYPE };
+    }
+    return { rootId, folder, name: folder?.filename || preferred };
   }
 
-  async findFile(mediaId, fileName, { createFolder = false } = {}) {
-    const { folder } = await this.resolveMediaFolder(mediaId, { create: createFolder });
+  async findFile(mediaId, fileName, { createFolder = false, folderName = '' } = {}) {
+    const { folder } = await this.resolveMediaFolder(mediaId, { create: createFolder, folderName });
     if (!folder) return null;
     const files = await this.listFolder(Number(folder.fileId));
     return files.find((entry) => Number(entry.type) !== FOLDER_TYPE && entry.filename === fileName) || null;
@@ -309,7 +313,8 @@ export class Pan123Adapter {
 
   async upload(key, blob, meta = null) {
     const { mediaId } = parsePan123Key(key);
-    const { folder } = await this.resolveMediaFolder(mediaId, { create: true });
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const { folder } = await this.resolveMediaFolder(mediaId, { create: true, folderName });
     if (!folder) throw new Error('123 云盘媒体目录创建失败');
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const etag = md5Hex(bytes);
@@ -367,14 +372,16 @@ export class Pan123Adapter {
 
   async download(key, meta = null) {
     const { mediaId } = parsePan123Key(key);
-    const file = await this.findFile(mediaId, pan123FileName(key, meta));
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const file = await this.findFile(mediaId, pan123FileName(key, meta), { folderName });
     if (!file) throw new Error(`123 云盘文件不存在：${key}`);
     return this.downloadUrl(await this.downloadInfo(file.fileId));
   }
 
   async stat(key, meta = null) {
     const { mediaId } = parsePan123Key(key);
-    const file = await this.findFile(mediaId, pan123FileName(key, meta));
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const file = await this.findFile(mediaId, pan123FileName(key, meta), { folderName });
     if (!file) return null;
     return {
       key,
@@ -396,7 +403,10 @@ export class Pan123Adapter {
   async removePrefix(prefix, context = null) {
     const { mediaId } = parsePan123Key(prefix);
     if (!mediaId) return 0;
-    const { folder } = await this.resolveMediaFolder(mediaId);
+    const folderName = String(
+      context?.manifest?.storageDirectory || context?.remoteDirectory || context?.directoryName || ''
+    ).trim();
+    const { folder } = await this.resolveMediaFolder(mediaId, { folderName });
     if (!folder) return 0;
     await this.apiData('POST', '/api/v1/file/trash', {
       body: { fileIDs: [Number(folder.fileId)] }
@@ -517,7 +527,7 @@ export class Pan123Adapter {
       this.clearFolderCache();
       return { deleted: 1 };
     }
-    const removed = await this.removePrefix(`${this.id}::${item.id}::`);
+    const removed = await this.removePrefix(`${this.id}::${item.id}::`, item);
     return { deleted: removed };
   }
 
@@ -537,11 +547,19 @@ export class Pan123Adapter {
       ...item.manifest,
       source: { ...item.manifest.source, fileName: name }
     };
-    const { folder } = await this.resolveMediaFolder(item.id, { create: true });
+    const folderName = String(item.manifest.storageDirectory || item.directoryName || '').trim();
+    const { folder } = await this.resolveMediaFolder(item.id, { create: true, folderName });
     if (!folder) throw new Error('123 云盘媒体目录不存在');
     await this.upload(
       `${this.id}::${item.id}::manifest::0`,
-      new Blob([JSON.stringify(updated, null, 2)], { type: 'application/json' })
+      new Blob([JSON.stringify(updated, null, 2)], { type: 'application/json' }),
+      {
+        fileName: item.fileName,
+        directoryName: folderName,
+        remoteDirectory: folderName,
+        mediaId: item.id,
+        role: 'manifest'
+      }
     );
     this.clearFolderCache(Number(folder.fileId));
     return { name };
@@ -555,7 +573,8 @@ export class Pan123Adapter {
     const urlCache = new Map();
     let prepared = null;
     const prepare = async () => {
-      const { folder } = await this.resolveMediaFolder(media.id);
+      const folderName = String(media.manifest?.storageDirectory || media.directoryName || '').trim();
+      const { folder } = await this.resolveMediaFolder(media.id, { folderName });
       if (!folder) throw new Error('123 云盘媒体目录不存在');
       const files = await this.listFolder(Number(folder.fileId));
       return new Map(files.map((entry) => [entry.filename, entry]));
@@ -587,7 +606,8 @@ export class Pan123Adapter {
 
   async buildStreamSpec(media, options = {}) {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
-    const { folder } = await this.resolveMediaFolder(media.id);
+    const folderName = String(media.manifest?.storageDirectory || media.directoryName || '').trim();
+    const { folder } = await this.resolveMediaFolder(media.id, { folderName });
     if (!folder) return null;
     const files = await this.listFolder(Number(folder.fileId));
     const byName = new Map(files.map((entry) => [entry.filename, entry]));

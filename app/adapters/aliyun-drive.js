@@ -208,22 +208,26 @@ export class AliyunDriveAdapter {
     return children.find((entry) => entry.type === FOLDER_TYPE && entry.name === name) || null;
   }
 
-  async resolveMediaFolder(mediaId, { create = false } = {}) {
+  async resolveMediaFolder(mediaId, { create = false, folderName = '' } = {}) {
     const rootId = await this.ensureRoot();
-    const name = sanitizeAliyunSegment(mediaId);
-    let folder = await this.findFolder(rootId, name);
+    const legacy = sanitizeAliyunSegment(mediaId);
+    const preferred = folderName ? sanitizeAliyunSegment(folderName) : legacy;
+    let folder = await this.findFolder(rootId, preferred);
+    if (!folder && preferred !== legacy) {
+      folder = await this.findFolder(rootId, legacy);
+    }
     if (!folder && create) {
       folder = {
-        file_id: await this.createFolder(name, rootId),
-        name,
+        file_id: await this.createFolder(preferred, rootId),
+        name: preferred,
         type: FOLDER_TYPE
       };
     }
-    return { rootId, folder, name };
+    return { rootId, folder, name: folder?.name || preferred };
   }
 
-  async findFile(mediaId, fileName, { createFolder = false } = {}) {
-    const { folder } = await this.resolveMediaFolder(mediaId, { create: createFolder });
+  async findFile(mediaId, fileName, { createFolder = false, folderName = '' } = {}) {
+    const { folder } = await this.resolveMediaFolder(mediaId, { create: createFolder, folderName });
     if (!folder) return null;
     const files = await this.listFolder(folder.file_id);
     return files.find((entry) => entry.type !== FOLDER_TYPE && entry.name === fileName) || null;
@@ -282,7 +286,8 @@ export class AliyunDriveAdapter {
 
   async upload(key, blob, meta = null) {
     const { mediaId } = parseAliyunKey(key);
-    const { folder } = await this.resolveMediaFolder(mediaId, { create: true });
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const { folder } = await this.resolveMediaFolder(mediaId, { create: true, folderName });
     if (!folder) throw new Error('阿里云盘媒体目录创建失败');
     const driveId = await this.ensureDriveId();
     const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -342,14 +347,16 @@ export class AliyunDriveAdapter {
 
   async download(key, meta = null) {
     const { mediaId } = parseAliyunKey(key);
-    const file = await this.findFile(mediaId, aliyunFileName(key, meta));
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const file = await this.findFile(mediaId, aliyunFileName(key, meta), { folderName });
     if (!file) throw new Error(`阿里云盘文件不存在：${key}`);
     return this.downloadUrl(await this.downloadInfo(file.file_id));
   }
 
   async stat(key, meta = null) {
     const { mediaId } = parseAliyunKey(key);
-    const file = await this.findFile(mediaId, aliyunFileName(key, meta));
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const file = await this.findFile(mediaId, aliyunFileName(key, meta), { folderName });
     if (!file) return null;
     return {
       key,
@@ -368,7 +375,10 @@ export class AliyunDriveAdapter {
   async removePrefix(prefix, context = null) {
     const { mediaId } = parseAliyunKey(prefix);
     if (!mediaId) return 0;
-    const { folder } = await this.resolveMediaFolder(mediaId);
+    const folderName = String(
+      context?.manifest?.storageDirectory || context?.remoteDirectory || context?.directoryName || ''
+    ).trim();
+    const { folder } = await this.resolveMediaFolder(mediaId, { folderName });
     if (!folder) return 0;
     await this.recycle(folder.file_id);
     this.folderCache.delete(mediaId);
@@ -485,7 +495,7 @@ export class AliyunDriveAdapter {
       await this.recycle(item.rawKey);
       return { deleted: 1 };
     }
-    const removed = await this.removePrefix(`${this.id}::${item.id}::`);
+    const removed = await this.removePrefix(`${this.id}::${item.id}::`, item);
     return { deleted: removed };
   }
 
@@ -508,11 +518,19 @@ export class AliyunDriveAdapter {
       ...item.manifest,
       source: { ...item.manifest.source, fileName: name }
     };
-    const { folder } = await this.resolveMediaFolder(item.id, { create: true });
+    const folderName = String(item.manifest.storageDirectory || item.directoryName || '').trim();
+    const { folder } = await this.resolveMediaFolder(item.id, { create: true, folderName });
     if (!folder) throw new Error('阿里云盘媒体目录不存在');
     await this.upload(
       `${this.id}::${item.id}::manifest::0`,
-      new Blob([JSON.stringify(updated, null, 2)], { type: 'application/json' })
+      new Blob([JSON.stringify(updated, null, 2)], { type: 'application/json' }),
+      {
+        fileName: item.fileName,
+        directoryName: folderName,
+        remoteDirectory: folderName,
+        mediaId: item.id,
+        role: 'manifest'
+      }
     );
     this.clearFolderCache(folder.file_id);
     return { name };
@@ -526,7 +544,8 @@ export class AliyunDriveAdapter {
     const urlCache = new Map();
     let prepared = null;
     const prepare = async () => {
-      const { folder } = await this.resolveMediaFolder(media.id);
+      const folderName = String(media.manifest?.storageDirectory || media.directoryName || '').trim();
+      const { folder } = await this.resolveMediaFolder(media.id, { folderName });
       if (!folder) throw new Error('阿里云盘媒体目录不存在');
       const files = await this.listFolder(folder.file_id);
       return new Map(files.map((entry) => [entry.name, entry]));
@@ -558,7 +577,8 @@ export class AliyunDriveAdapter {
 
   async buildStreamSpec(media, options = {}) {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
-    const { folder } = await this.resolveMediaFolder(media.id);
+    const folderName = String(media.manifest?.storageDirectory || media.directoryName || '').trim();
+    const { folder } = await this.resolveMediaFolder(media.id, { folderName });
     if (!folder) return null;
     const files = await this.listFolder(folder.file_id);
     const byName = new Map(files.map((entry) => [entry.name, entry]));

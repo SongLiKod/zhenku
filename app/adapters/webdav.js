@@ -119,12 +119,25 @@ export class WebdavAdapter {
 
   async directoryFor(mediaId, meta = null) {
     const map = await this.directoryMap();
-    if (meta?.fileName) {
-      let directory = mediaDirName(meta.fileName, mediaId, meta.directoryName);
+    const explicit = String(
+      meta?.remoteDirectory || meta?.storageDirectory || meta?.directoryName || ''
+    ).trim();
+    if (explicit) {
+      let directory = mediaDirName(meta?.fileName || mediaId, mediaId, explicit);
       const conflict = Object.entries(map).some(([id, value]) => id !== mediaId && value === directory);
       if (conflict) directory = `${directory}_${String(mediaId).slice(-6)}`;
       map[mediaId] = directory;
       await this.rememberDirectory(mediaId, directory);
+      return directory;
+    }
+    if (meta?.fileName) {
+      let directory = mediaDirName(meta.fileName, mediaId, '');
+      const conflict = Object.entries(map).some(([id, value]) => id !== mediaId && value === directory);
+      if (conflict) directory = `${directory}_${String(mediaId).slice(-6)}`;
+      if (map[mediaId] !== directory) {
+        map[mediaId] = directory;
+        await this.rememberDirectory(mediaId, directory);
+      }
       return directory;
     }
     return map[mediaId] || mediaId;
@@ -365,9 +378,9 @@ export class WebdavAdapter {
     };
   }
 
-  async remove(key) {
-    let response = await this.request('DELETE', await this.fileUrl(key));
-    if (response.status === 404 || response.status === 409) {
+  async remove(key, meta = null) {
+    let response = await this.request('DELETE', await this.fileUrl(key, meta));
+    if ((response.status === 404 || response.status === 409) && !meta) {
       response = await this.request('DELETE', keyUrl(this.baseUrl, key));
     }
     if (![200, 204, 404, 409].includes(response.status)) {
@@ -403,7 +416,12 @@ export class WebdavAdapter {
 
   async removePrefix(prefix, context = null) {
     const { mediaId } = parseMediaKey(prefix);
-    const directory = await this.directoryFor(mediaId, context);
+    const directory = await this.directoryFor(mediaId, context ? {
+      fileName: context.fileName,
+      directoryName: context.directoryName || '',
+      remoteDirectory: context.manifest?.storageDirectory || context.remoteDirectory || '',
+      mediaId
+    } : null);
     let removed = await this.removeDirectory(`${this.baseUrl}/${encodeURIComponent(directory)}`);
     // 兼容旧版本布局：backendId/mediaId/seg/0
     if (removed === 0) {
@@ -432,6 +450,7 @@ export class WebdavAdapter {
     const context = {
       fileName: item.fileName,
       directoryName: item.directoryName || '',
+      remoteDirectory: item.manifest?.storageDirectory || '',
       mediaId: item.id
     };
     const removed = await this.removePrefix(`${this.id}::${item.id}::`, context);
@@ -458,6 +477,7 @@ export class WebdavAdapter {
     const context = {
       fileName: item.fileName,
       directoryName: item.directoryName || '',
+      remoteDirectory: item.manifest?.storageDirectory || '',
       mediaId: item.id
     };
     const directory = await this.directoryFor(item.id, context);
@@ -507,8 +527,8 @@ export class WebdavAdapter {
     }));
   }
 
-  async getResolvedUrl(key) {
-    return this.fileUrl(key);
+  async getResolvedUrl(key, meta = null) {
+    return this.fileUrl(key, meta);
   }
 
   async propfindEntries(url, depth = '1') {
@@ -581,7 +601,10 @@ export class WebdavAdapter {
           ? media.backendIds
           : (media.backendId ? [media.backendId] : []);
         if (!ids.includes(this.id)) continue;
-        const directory = dirMap[media.id] || media.directoryName || mediaDirName(media.fileName, media.id);
+        const directory = media.manifest.storageDirectory
+          || media.directoryName
+          || dirMap[media.id]
+          || mediaDirName(media.fileName, media.id);
         seenDirs.add(directory);
         items.push(buildCloudMedia(media.manifest, {
           backendId: this.id,
@@ -725,6 +748,7 @@ export class WebdavAdapter {
     const meta = {
       fileName: media.fileName,
       directoryName: media.directoryName || '',
+      remoteDirectory: media.manifest?.storageDirectory || '',
       mediaId: media.id
     };
     const directory = await this.directoryFor(media.id, meta);
@@ -750,6 +774,12 @@ export class WebdavAdapter {
   async buildStreamSpec(media, options = {}) {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);
+    const directory = await this.directoryFor(media.id, {
+      fileName: media.fileName,
+      directoryName: media.directoryName || '',
+      remoteDirectory: media.manifest?.storageDirectory || '',
+      mediaId: media.id
+    });
     const headers = this.headers();
     const specs = [];
     let offset = 0;
@@ -758,6 +788,7 @@ export class WebdavAdapter {
       const url = await this.fileUrl(key, {
         fileName: media.fileName,
         directoryName: media.directoryName || '',
+        remoteDirectory: directory,
         mediaId: media.id,
         remoteName: segment.remoteName || null
       });

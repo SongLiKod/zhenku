@@ -59,6 +59,7 @@ async function readSegmentBlob(media, segment, scope) {
   const meta = {
     fileName: media.fileName,
     directoryName: media.directoryName || '',
+    remoteDirectory: media.manifest?.storageDirectory || media.directoryName || '',
     mediaId: media.id,
     remoteName: segment.remoteName || null,
     manifestFsid: media.manifest?._manifestFsid || null,
@@ -67,6 +68,8 @@ async function readSegmentBlob(media, segment, scope) {
     expectedSize: Number(segment.sizeBytes) || null,
     sha256: segment.sha256 || null,
     encrypted: Boolean(media.encrypted),
+    remote: segment.remote || null,
+    fsid: segment.fsid || null,
     skipList: Boolean(media.manifest?.remoteAlbum?.id)
   };
   // 分片拉取失败时自动重试；后端地址失效时退回本机 IndexedDB 副本。

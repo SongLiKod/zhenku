@@ -75,7 +75,7 @@ npm run desktop:build     # 生成便携版 exe（不打包安装器）
 移动端复用同一套 Web UI + Rust 原生能力，通过 Tauri 2 Mobile 打包：
 
 - **Android APK 已生成**：
-  `release/android/Zhenku-0.1.25-android.apk`
+  `release/android/Zhenku-0.1.26-android.apk`
 - release 构建，仅包含 `arm64-v8a`，适合大多数现代 Android 手机；使用 Android debug keystore 签名，仅用于测试。
 - 构建命令（Windows + Android SDK/NDK）：
 
@@ -166,8 +166,8 @@ base64 -w0 zhenku-release.keystore > keystore.base64.txt
 
 - 统一存储适配器：`local`（IndexedDB）、`webdav`（真实 WebDAV）、`onedrive`（Microsoft Graph + 设备代码授权，实验性）、`google-drive`（Drive API + OAuth，实验性）、`pan123`（123 云盘开放平台，实验性）、`aliyun-drive`（阿里云盘开放平台，实验性）、`baidu-drive`（百度网盘开放平台，实验性）、`yike`（一刻相册演示 / 非官方 Cookie 真实模式）。
 - **WebDAV 真实存储**：可配置服务器地址、用户名、密码；支持连接测试、上传、下载、HEAD、删除。桌面端通过 Rust 原生网络层访问，绕过浏览器 CORS；Web 端通过 `scripts/serve.mjs` 内置的 `/api/webdav-proxy` 同源代理转发，不再受 CORS 限制。设置页内置坚果云、Nextcloud、群晖、Seafile、Cloudreve、AList/OpenList、rclone、Koofr、pCloud、Yandex Disk、InfiniCLOUD 等预设；坚果云请填写 `https://dav.jianguoyun.com/dav/`，旧配置中的 `/zhenku` 等路径会自动纠正。
-- **按媒体独立目录 + 自定义名称**：导入页每个文件都有“目录名”输入框；留空时默认使用原文件名（不含扩展名）作为目录/相册名，自定义时使用输入的名称。WebDAV 会创建该子目录并放入 `seg_0000.bin`、`manifest.json`、`poster.jpg`；一刻相册会创建同名相册。WebDAV 的上传根目录由配置的 WebDAV 地址决定。
-- **一刻相册 Cookie 模式（实验性、非官方）**：使用你自己登录 photo.baidu.com 后的 Cookie 调用其网页端私有接口，真实上传到一刻相册。每个媒体会创建一个同名相册，作为该文件所有分片的独立目录；桌面端走原生网络，Web / 手机浏览器通过同源 API 代理（`scripts/serve.mjs` 已内置 `/api/yike-proxy`）。接口可能失效，且存在平台服务条款与账号风控风险。官方接入仍需百度网盘开放平台合作凭据。一刻相册不接受 `.webm` 等扩展名时会自动改用 `.mp4` / `.jpg` 重试（分片字节不变，索引仍记录真实 MIME），避免 `errno=50100/-7`。
+- **按媒体独立目录 + 自定义名称**：导入页每个文件都有“目录名”输入框；填写自定义名称时，所有存储后端统一使用该自定义目录/相册名。新上传的加密素材未填写自定义名时，使用「原文件名前 4 个有效字符的拼音首字母_16 位随机十六进制」作为云端目录/相册名（例如 `qzsn_0123456789abcdef`），写入 manifest 的 `storageDirectory`，本软件内媒体名称仍保持锁定显示加密名、解锁后显示原始文件名；未加密且未填写自定义名时保持原有目录规则。旧版已上传的目录/相册不改名，读取时仍兼容旧路径。WebDAV 会创建该子目录并放入随机名分片、`manifest.json`、`poster.jpg`；一刻相册会创建同名相册。
+- **一刻相册 Cookie 模式（实验性、非官方）**：使用你自己登录 photo.baidu.com 后的 Cookie 调用其网页端私有接口，真实上传到一刻相册。每个媒体会创建一个相册，作为该文件所有分片的独立目录；桌面端走原生网络，Web / 手机浏览器通过同源 API 代理（`scripts/serve.mjs` 已内置 `/api/yike-proxy`）。新上传的分片（加密与未加密均适用）使用随机十六进制文件名（保留平台可接受的媒体扩展名，如 `<16位hex>.mp4`），不再全部使用 `_seg_N` 命名；旧版 `_seg_N` 分片继续兼容解析。接口可能失效，且存在平台服务条款与账号风控风险。官方接入仍需百度网盘开放平台合作凭据。一刻相册不接受 `.webm` 等扩展名时会自动改用 `.mp4` / `.jpg` 重试（分片字节不变，索引仍记录真实 MIME），避免 `errno=50100/-7`。
 - **多后端镜像上传**：导入页的存储后端支持多选；选中多个时，同一份分片 / 封面 / 索引会分别上传到每个后端。媒体记录保存 `backendIds`，播放和删除会自动遍历所有后端；某个后端失败会标记失败并可从断点继续。
 - 上传队列：并发控制（1–32 路）、失败重试、断点续传（已存在的分片跳过）、暂停 / 继续、删除媒体时自动取消任务。
 - 可选仅 Wi-Fi 上传；可配置默认后端。

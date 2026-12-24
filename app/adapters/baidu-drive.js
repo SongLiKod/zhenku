@@ -234,14 +234,19 @@ export class BaiduDriveAdapter {
     return entries.find((entry) => Number(entry.isdir) === 1 && entry.server_filename === name) || null;
   }
 
-  async resolveMediaFolder(mediaId, { create = false } = {}) {
+  async resolveMediaFolder(mediaId, { create = false, folderName = '' } = {}) {
     const rootPath = await this.ensureRoot();
-    const name = sanitizeBaiduSegment(mediaId);
-    let folder = await this.findFolder(rootPath, name);
-    if (!folder && create) {
-      await this.createFolder(`${rootPath}/${name}`);
-      folder = { server_filename: name, isdir: 1, path: `${rootPath}/${name}` };
+    const legacy = sanitizeBaiduSegment(mediaId);
+    const preferred = folderName ? sanitizeBaiduSegment(folderName) : legacy;
+    let folder = await this.findFolder(rootPath, preferred);
+    if (!folder && preferred !== legacy) {
+      folder = await this.findFolder(rootPath, legacy);
     }
+    if (!folder && create) {
+      await this.createFolder(`${rootPath}/${preferred}`);
+      folder = { server_filename: preferred, isdir: 1, path: `${rootPath}/${preferred}` };
+    }
+    const name = folder?.server_filename || preferred;
     return { rootPath, folder, path: `${rootPath}/${name}`, name };
   }
 
@@ -268,7 +273,8 @@ export class BaiduDriveAdapter {
 
   async upload(key, blob, meta = null) {
     const { mediaId } = parseBaiduKey(key);
-    const { folder, path: folderPath } = await this.resolveMediaFolder(mediaId, { create: true });
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const { folder, path: folderPath } = await this.resolveMediaFolder(mediaId, { create: true, folderName });
     if (!folder) throw new Error('百度网盘媒体目录创建失败');
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const filename = baiduFileName(key, meta);
@@ -388,7 +394,8 @@ export class BaiduDriveAdapter {
 
   async download(key, meta = null) {
     const { mediaId } = parseBaiduKey(key);
-    const { path: folderPath } = await this.resolveMediaFolder(mediaId);
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const { path: folderPath } = await this.resolveMediaFolder(mediaId, { folderName });
     const file = await this.findFile(folderPath, baiduFileName(key, meta));
     if (!file) throw new Error(`百度网盘文件不存在：${key}`);
     return this.downloadUrl(await this.downloadInfo(file.fs_id));
@@ -396,7 +403,8 @@ export class BaiduDriveAdapter {
 
   async stat(key, meta = null) {
     const { mediaId } = parseBaiduKey(key);
-    const { path: folderPath } = await this.resolveMediaFolder(mediaId);
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const { path: folderPath } = await this.resolveMediaFolder(mediaId, { folderName });
     const file = await this.findFile(folderPath, baiduFileName(key, meta));
     if (!file) return null;
     return {
@@ -426,7 +434,10 @@ export class BaiduDriveAdapter {
   async removePrefix(prefix, context = null) {
     const { mediaId } = parseBaiduKey(prefix);
     if (!mediaId) return 0;
-    const { folder, path } = await this.resolveMediaFolder(mediaId);
+    const folderName = String(
+      context?.manifest?.storageDirectory || context?.remoteDirectory || context?.directoryName || ''
+    ).trim();
+    const { folder, path } = await this.resolveMediaFolder(mediaId, { folderName });
     if (!folder) return 0;
     await this.removePath(path);
     return 1;
@@ -547,7 +558,7 @@ export class BaiduDriveAdapter {
       if (file) await this.removePath(`${rootPath}/${file.server_filename}`);
       return { deleted: 1 };
     }
-    const removed = await this.removePrefix(`${this.id}::${item.id}::`);
+    const removed = await this.removePrefix(`${this.id}::${item.id}::`, item);
     return { deleted: removed };
   }
 
@@ -573,10 +584,18 @@ export class BaiduDriveAdapter {
       ...item.manifest,
       source: { ...item.manifest.source, fileName: name }
     };
-    const { path } = await this.resolveMediaFolder(item.id, { create: true });
+    const folderName = String(item.manifest.storageDirectory || item.directoryName || '').trim();
+    const { path } = await this.resolveMediaFolder(item.id, { create: true, folderName });
     await this.upload(
       `${this.id}::${item.id}::manifest::0`,
-      new Blob([JSON.stringify(updated, null, 2)], { type: 'application/json' })
+      new Blob([JSON.stringify(updated, null, 2)], { type: 'application/json' }),
+      {
+        fileName: item.fileName,
+        directoryName: folderName,
+        remoteDirectory: folderName,
+        mediaId: item.id,
+        role: 'manifest'
+      }
     );
     this.clearCache(path);
     return { name };
@@ -590,7 +609,8 @@ export class BaiduDriveAdapter {
     const urlCache = new Map();
     let prepared = null;
     const prepare = async () => {
-      const { path: folderPath } = await this.resolveMediaFolder(media.id);
+      const folderName = String(media.manifest?.storageDirectory || media.directoryName || '').trim();
+      const { path: folderPath } = await this.resolveMediaFolder(media.id, { folderName });
       const files = await this.listDir(folderPath);
       return new Map(files.map((entry) => [entry.server_filename, entry]));
     };
@@ -621,7 +641,8 @@ export class BaiduDriveAdapter {
 
   async buildStreamSpec(media, options = {}) {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
-    const { path: folderPath } = await this.resolveMediaFolder(media.id);
+    const folderName = String(media.manifest?.storageDirectory || media.directoryName || '').trim();
+    const { path: folderPath } = await this.resolveMediaFolder(media.id, { folderName });
     const files = await this.listDir(folderPath);
     const byName = new Map(files.map((entry) => [entry.server_filename, entry]));
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);

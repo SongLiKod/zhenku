@@ -15,6 +15,7 @@ import { getSettings } from './settings.js';
 import { log } from './logs.js';
 import { mediaDisplayName } from './media-privacy.js';
 import { sleep } from '../utils.js';
+import { createRemoteFolderName } from '../core/remote-folder-name.js';
 
 const items = new Map();
 const pending = [];
@@ -158,6 +159,23 @@ export function retryUpload(mediaId) {
   return enqueueUpload(mediaId);
 }
 
+/**
+ * 计算本次上传使用的远端文件夹/相册名：
+ * - 用户填写自定义目录名：所有后端统一使用自定义名；
+ * - 新上传的加密素材未填写自定义名：使用「前4字拼音首字母_16位随机hex」；
+ * - 旧的分片已部分上传的媒体：沿用旧目录规则，避免续传时找不到已上传分片；
+ * - 未加密且无自定义名：保持各后端原有目录规则。
+ */
+function resolveRemoteDirectoryName(media) {
+  const custom = String(media.directoryName || '').trim();
+  if (custom) return custom;
+  const existing = String(media.manifest?.storageDirectory || '').trim();
+  if (existing) return existing;
+  if (!media.encrypted) return '';
+  if ((media.uploadedSegments || 0) > 0 || media.status === 'partial') return '';
+  return createRemoteFolderName(media.fileName || 'media');
+}
+
 async function loadMediaItem(item) {
   const media = await dbGet('media', item.mediaId);
   if (!media) throw new Error('媒体记录已不存在');
@@ -188,6 +206,14 @@ async function processItem(mediaId) {
     media = loaded.media;
     const backendList = loaded.backends;
     const adapters = backendList.map((backend) => ({ backend, adapter: createAdapter(backend) }));
+    const remoteDirectory = resolveRemoteDirectoryName(media);
+    if (remoteDirectory && media.manifest) {
+      const currentDirectory = String(media.manifest.storageDirectory || '').trim();
+      if (currentDirectory !== remoteDirectory) {
+        media.manifest = { ...media.manifest, storageDirectory: remoteDirectory };
+        media.updatedAt = new Date().toISOString();
+      }
+    }
 
     item.status = 'uploading';
     item.percent = 0;
@@ -229,7 +255,7 @@ async function processItem(mediaId) {
         const remoteKey = segmentKey(backend.id, media.id, segment.index);
         const segmentMeta = {
           fileName: media.fileName,
-          directoryName: media.directoryName || '',
+          directoryName: remoteDirectory,
           mediaId: media.id,
           role: 'segment',
           index: segment.index,
@@ -272,7 +298,7 @@ async function processItem(mediaId) {
         const poster = stagingPoster || (await getBlob(remotePosterKey));
         const posterMeta = {
           fileName: media.fileName,
-          directoryName: media.directoryName || '',
+          directoryName: remoteDirectory,
           mediaId: media.id,
           role: 'poster',
           expectedSize: poster?.size || null
@@ -299,7 +325,7 @@ async function processItem(mediaId) {
       try {
         await withUploadRetry(() => adapter.upload(manifestKey(backend.id, media.id), manifestBlob, {
           fileName: media.fileName,
-          directoryName: media.directoryName || '',
+          directoryName: remoteDirectory,
           mediaId: media.id,
           role: 'manifest'
         }));
