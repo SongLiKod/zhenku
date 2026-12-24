@@ -851,8 +851,10 @@ export async function render(root) {
         });
         if (!ok) return;
         try {
-          await deleteCloudItem(item);
-          toast('云端文件已删除', { type: 'ok' });
+          const result = await deleteCloudItem(item);
+          if (result?.notFound) toast('云端文件已不存在，已从本软件移除', { type: 'ok' });
+          else if (result?.localRemoved) toast('云端文件与本地记录已删除', { type: 'ok' });
+          else toast('云端文件已删除', { type: 'ok' });
           await loadCloud(true);
         } catch (error) {
           toast(error.message, { type: 'err', title: '删除失败' });

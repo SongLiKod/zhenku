@@ -89,6 +89,11 @@ function isYikeExtensionError(error) {
   return /errno=(50100|-7)\b/.test(message) || /扩展名|媒体类型|文件类型/.test(message);
 }
 
+function isYikeMissingError(error) {
+  const message = String(error?.message || error || '');
+  return /(?:不存在|未找到|找不到|已删除|not\s*found|does\s*not\s*exist|missing|gone|HTTP\s*(?:404|410)\b|errno\s*=\s*(?:-9|-6|99)\b)/i.test(message);
+}
+
 function remoteName(key, extension = 'mp4') {
   const base = key.replace(/::/g, '_');
   // 一刻相册 precreate 只接受已知媒体扩展名；无扩展名或 .bin 会返回 errno -7。
@@ -1790,6 +1795,8 @@ export class YikeCookieAdapter {
           }));
           deleted++;
         } catch (err) {
+          // 云端已被外部删除时，失效 fsid 视为已经删除，保证重复点击删除可以清理本地记录。
+          if (isYikeMissingError(err)) continue;
           failures.push({ fsid, error: err.message });
         }
       }
@@ -1816,48 +1823,10 @@ export class YikeCookieAdapter {
     const mediaId = String(prefix).split('::')[1] || '';
     const mapping = await this.map();
     const keys = Object.keys(mapping).filter((key) => key.startsWith(prefix));
-    // 新上传的随机分片名不含 mediaId，直接使用索引里记录的分片 / 封面 / manifest fsid。
-    const manifestFsids = [];
     const contextManifest = context?.manifest || null;
-    if (contextManifest) {
-      if (contextManifest._manifestFsid) manifestFsids.push(contextManifest._manifestFsid);
-      if (contextManifest.poster?.remote?.fsid) manifestFsids.push(contextManifest.poster.remote.fsid);
-      else if (contextManifest.poster?.fsid) manifestFsids.push(contextManifest.poster.fsid);
-      for (const segment of contextManifest.segments || []) {
-        if (segment.remote?.fsid) manifestFsids.push(segment.remote.fsid);
-        else if (segment.fsid) manifestFsids.push(segment.fsid);
-      }
-    }
-    // 优先使用当前云端列表里的 fsid；mapping 可能残留之前上传/重命名的旧 fsid，
-    // 而批量删除接口只要遇到一个失效 fsid 就会整体返回 errno=99。
-    let fsids = [];
-    if (mediaId) {
-      try {
-        const items = await this.listPages();
-        fsids = items
-          .filter((item) => String(item.path || '').includes(`_${mediaId}_`))
-          .filter((item) => /_(seg_\d+|poster|manifest[^/]*)\.[a-z0-9]+$/i.test(String(item.path || '')))
-          .map((item) => item.fsid)
-          .filter(Boolean);
-      } catch {
-        fsids = [];
-      }
-    }
-    if (!fsids.length) {
-      fsids = keys.map((key) => mapping[key].fsid).filter(Boolean);
-    }
-    fsids.push(...manifestFsids);
-    fsids = [...new Set(fsids.map((value) => String(value)).filter((value) => /^\d+$/.test(value)))];
-    if (fsids.length) {
-      await this.deleteFsids(fsids);
-      for (const key of Object.keys(mapping)) {
-        if (key.startsWith(prefix) || (mediaId && key.includes(`::${mediaId}::`))) delete mapping[key];
-      }
-      await this.saveMap();
-    }
     const albumMap = await this.albumMap();
     let album = albumMap[mediaId];
-    // 云端库重新添加后端后 albumMap 可能是空的，按索引记录的相册 ID / 名称找回相册再删除。
+    // 云端库重新添加后端后 albumMap 可能是空的，按索引记录的相册 ID / 名称找回相册。
     if (!album?.albumId && context) {
       const title = safeFileName(
         contextManifest?.remoteAlbum?.title
@@ -1885,9 +1854,66 @@ export class YikeCookieAdapter {
             };
           }
         } catch {
-          /* 找不回首相册时只删文件 */
+          /* 找不回首相册时继续按索引和映射删除文件 */
         }
       }
+    }
+    // 相册内文件比全局列表更可靠：新版随机分片名不含 mediaId，也能从相册完整拿到待删 fsid。
+    const albumFsids = [];
+    if (album?.albumId) {
+      try {
+        const files = await this.listAlbumFiles(album.albumId);
+        for (const file of files) {
+          const fsid = file.fsid ?? file.fs_id;
+          const path = String(file.path || '');
+          if (!fsid) continue;
+          if (/_(?:seg_\d+|poster|manifest[^/]*)\.[a-z0-9]+$/i.test(path)
+            || /(?:^|\/)[0-9a-f]{16}\.[a-z0-9]+$/i.test(path)) {
+            albumFsids.push(fsid);
+          }
+        }
+      } catch {
+        /* 相册已不存在时回落索引 / 映射 */
+      }
+    }
+    // 新上传的随机分片名不含 mediaId，直接使用索引里记录的分片 / 封面 / manifest fsid。
+    const manifestFsids = [];
+    if (contextManifest) {
+      if (contextManifest._manifestFsid) manifestFsids.push(contextManifest._manifestFsid);
+      if (contextManifest.poster?.remote?.fsid) manifestFsids.push(contextManifest.poster.remote.fsid);
+      else if (contextManifest.poster?.fsid) manifestFsids.push(contextManifest.poster.fsid);
+      for (const segment of contextManifest.segments || []) {
+        if (segment.remote?.fsid) manifestFsids.push(segment.remote.fsid);
+        else if (segment.fsid) manifestFsids.push(segment.fsid);
+      }
+    }
+    // 优先使用当前云端列表里的 fsid；mapping 可能残留之前上传/重命名的旧 fsid，
+    // 而批量删除接口只要遇到一个失效 fsid 就会整体返回 errno=99。
+    let fsids = [];
+    if (mediaId) {
+      try {
+        const items = await this.listPages();
+        fsids = items
+          .filter((item) => String(item.path || '').includes(`_${mediaId}_`))
+          .filter((item) => /_(seg_\d+|poster|manifest[^/]*)\.[a-z0-9]+$/i.test(String(item.path || '')))
+          .map((item) => item.fsid)
+          .filter(Boolean);
+      } catch {
+        fsids = [];
+      }
+    }
+    if (!fsids.length) {
+      fsids = keys.map((key) => mapping[key].fsid).filter(Boolean);
+    }
+    fsids.push(...manifestFsids, ...albumFsids);
+    fsids = [...new Set(fsids.map((value) => String(value)).filter((value) => /^\d+$/.test(value)))];
+    let deleted = 0;
+    if (fsids.length) {
+      deleted = await this.deleteFsids(fsids);
+      for (const key of Object.keys(mapping)) {
+        if (key.startsWith(prefix) || (mediaId && key.includes(`::${mediaId}::`))) delete mapping[key];
+      }
+      await this.saveMap();
     }
     if (album?.albumId) {
       try {
@@ -1900,12 +1926,12 @@ export class YikeCookieAdapter {
           })
         });
       } catch {
-        /* 相册删除失败不影响文件删除结果 */
+        /* 相册已不存在或删除失败不影响文件删除结果 */
       }
       delete albumMap[mediaId];
       await this.saveAlbumMap(albumMap);
     }
-    return fsids.length;
+    return deleted;
   }
 
   async deleteCloudItem(item) {

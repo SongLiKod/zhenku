@@ -11,6 +11,35 @@ import { Pan123Adapter } from '../app/adapters/pan123.js';
 import { AliyunDriveAdapter } from '../app/adapters/aliyun-drive.js';
 import { BaiduDriveAdapter } from '../app/adapters/baidu-drive.js';
 import { pinyinInitialsPrefix, createRemoteFolderName } from '../app/core/remote-folder-name.js';
+import {
+  computeVideoFullscreenAngle,
+  videoFullscreenStageSize
+} from '../app/ui/video-fullscreen.js';
+
+test('video fullscreen auto-rotates mismatched orientations and supports manual rotation', () => {
+  assert.equal(computeVideoFullscreenAngle({
+    videoWidth: 1920, videoHeight: 1080, viewportWidth: 412, viewportHeight: 915
+  }), 90);
+  assert.equal(computeVideoFullscreenAngle({
+    videoWidth: 1080, videoHeight: 1920, viewportWidth: 412, viewportHeight: 915
+  }), 0);
+  assert.equal(computeVideoFullscreenAngle({
+    videoWidth: 1080, videoHeight: 1920, viewportWidth: 915, viewportHeight: 412
+  }), 0);
+  assert.equal(computeVideoFullscreenAngle({
+    videoWidth: 1920, videoHeight: 1080, viewportWidth: 915, viewportHeight: 412
+  }), 0);
+  assert.equal(computeVideoFullscreenAngle({
+    videoWidth: 1920, videoHeight: 1080, viewportWidth: 412, viewportHeight: 915, manualAngle: 180
+  }), 180);
+  assert.equal(computeVideoFullscreenAngle({
+    videoWidth: 1920, videoHeight: 1080, viewportWidth: 412, viewportHeight: 915, manualAngle: 450
+  }), 90);
+  assert.deepEqual(videoFullscreenStageSize(0, 412, 915), { width: 412, height: 915 });
+  assert.deepEqual(videoFullscreenStageSize(90, 412, 915), { width: 915, height: 412 });
+  assert.deepEqual(videoFullscreenStageSize(180, 412, 915), { width: 412, height: 915 });
+  assert.deepEqual(videoFullscreenStageSize(270, 412, 915), { width: 915, height: 412 });
+});
 
 test('mapLimit preserves order and caps concurrency', async () => {
   let active = 0;

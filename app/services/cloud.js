@@ -5,6 +5,7 @@ import { assembleMedia } from './playback.js';
 import { downloadBlob } from '../utils.js';
 import { isDesktop, registerStreamUrl } from '../desktop.js';
 import { attachDisplayName } from './media-privacy.js';
+import { removeMediaRecord } from './media.js';
 
 const streamUrls = new Map();
 const STREAM_URL_TTL_MS = 10 * 60 * 1000;
@@ -178,6 +179,13 @@ export async function downloadCloudMedia(item, options = {}) {
   return blob.size;
 }
 
+function isCloudDeleteNotFound(error) {
+  const status = Number(error?.status ?? error?.statusCode ?? 0);
+  if (status === 404 || status === 410) return true;
+  const message = String(error?.message || error || '');
+  return /(?:不存在|未找到|找不到|已删除|not\s*found|does\s*not\s*exist|missing|gone|HTTP\s*(?:404|410)\b|errno\s*=\s*(?:-9|-6|99)\b)/i.test(message);
+}
+
 /** 删除云端媒体（本应用分片目录 / 相册，或普通原始文件）。 */
 export async function deleteCloudItem(item) {
   if (!item?.backendId) throw new Error('缺少云端媒体信息');
@@ -187,9 +195,23 @@ export async function deleteCloudItem(item) {
   if (typeof adapter.deleteCloudItem !== 'function') {
     throw new Error('该存储后端不支持云端删除');
   }
-  const result = await adapter.deleteCloudItem(item);
+  let result = null;
+  let notFound = false;
+  try {
+    result = await adapter.deleteCloudItem(item);
+  } catch (error) {
+    if (!isCloudDeleteNotFound(error)) throw error;
+    notFound = true;
+    result = { deleted: 0 };
+  }
   clearCloudStreamUrl(item);
-  return result;
+  // 云端已不存在或已成功删除，都同步移除本机残留记录，避免云端库继续显示已删素材。
+  const localRemoved = await removeMediaRecord(item.id).catch(() => false);
+  return {
+    ...(result || {}),
+    notFound,
+    localRemoved
+  };
 }
 
 /** 修改云端媒体的显示名（一刻相册会同时重命名相册）。 */

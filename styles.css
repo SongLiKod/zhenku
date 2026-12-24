@@ -699,34 +699,50 @@ html[data-hints="off"] .hint-box { display: none; }
 .video-fs-toggle:hover { background: rgba(0, 0, 0, .86); }
 .video-fs-wrap.video-fs-faux {
   position: fixed;
-  inset: 0;
+  top: 50%;
+  left: 50%;
+  right: auto;
+  bottom: auto;
   z-index: 10000;
-  width: 100vw;
-  height: 100vh;
+  width: var(--fs-stage-w, 100vw);
+  height: var(--fs-stage-h, 100vh);
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
+  background: #000;
+  transform: translate(-50%, -50%) rotate(var(--fs-angle, 0deg));
+  transform-origin: center center;
 }
-.video-fs-wrap.video-fs-faux video,
+.video-fs-wrap.video-fs-faux video {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  object-fit: contain !important;
+  background: #000 !important;
+}
 .video-fs-wrap video:fullscreen,
 .video-fs-wrap video:-webkit-full-screen {
   width: 100vw;
   height: 100vh;
+  max-width: none;
   max-height: none;
   object-fit: contain;
+  background: #000;
 }
-.video-fs-wrap.video-fs-faux .video-fs-toggle {
-  top: calc(10px + env(safe-area-inset-top, 0px));
-  right: calc(10px + env(safe-area-inset-right, 0px));
+.video-fs-wrap.video-fs-faux > .video-fs-toggle {
+  display: none;
 }
 body.video-faux-fullscreen-active {
   overflow: hidden;
+  overscroll-behavior: none;
   touch-action: none;
 }
-.video-fs-exit {
+.video-fs-exit,
+.video-fs-rotate {
   position: fixed;
   top: calc(10px + env(safe-area-inset-top, 0px));
-  right: calc(10px + env(safe-area-inset-right, 0px));
   z-index: 10002;
   display: inline-flex;
   align-items: center;
@@ -741,7 +757,10 @@ body.video-faux-fullscreen-active {
   cursor: pointer;
   backdrop-filter: blur(8px);
 }
-.video-fs-exit[hidden] { display: none; }
+.video-fs-exit { right: calc(10px + env(safe-area-inset-right, 0px)); }
+.video-fs-rotate { left: calc(10px + env(safe-area-inset-left, 0px)); }
+.video-fs-exit[hidden],
+.video-fs-rotate[hidden] { display: none; }
 
 /* =============== Image fullscreen =============== */
 .image-fs-wrap {

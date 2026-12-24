@@ -55,6 +55,51 @@ test('yike never falls back to arbitrary albums when no album matches', async ()
   assert.equal(Object.keys(mapping).length, 0);
 });
 
+test('yike removePrefix gathers random album files and treats missing cloud files as already deleted', async () => {
+  const adapter = new YikeCookieAdapter({ id: 'yike_test', type: 'yike', config: {} });
+  const mapping = {
+    'yike_test::m_new::seg::0': { fsid: 10 },
+    'yike_test::m_new::seg::1': { fsid: 11 }
+  };
+  const albumMap = { m_new: { albumId: 'A1', tid: 'T1', title: 'qzsn_0123456789abcdef' } };
+  const deleteCalls = [];
+  let albumDeleted = false;
+  adapter.map = async () => mapping;
+  adapter.saveMap = async () => {};
+  adapter.albumMap = async () => albumMap;
+  adapter.saveAlbumMap = async () => {};
+  adapter.listPages = async () => [];
+  adapter.listAlbums = async () => [];
+  adapter.listAlbumFiles = async (albumId) => albumId === 'A1'
+    ? [
+        { fsid: 10, path: '/0123456789abcdef.mp4' },
+        { fsid: 11, path: '/fedcba9876543210.mp4' },
+        { fsid: 12, path: '/yike_test_m_new_manifest.mp4' },
+        { fsid: 13, path: '/yike_test_m_new_poster.jpg' }
+      ]
+    : [];
+  adapter.json = async (_method, url) => {
+    if (String(url).includes('/album/v1/delete')) {
+      albumDeleted = true;
+      return {};
+    }
+    if (String(url).includes('/file/v1/delete')) {
+      deleteCalls.push(new URL(url).searchParams.get('fsid_list'));
+      throw new Error('一刻相册接口错误：errno=99 文件不存在');
+    }
+    return {};
+  };
+  const removed = await adapter.removePrefix('yike_test::m_new::', {
+    manifest: { mediaId: 'm_new', segments: [{ index: 0 }, { index: 1 }] }
+  });
+  assert.equal(removed, 0);
+  const allDeleted = deleteCalls.join(',');
+  for (const fsid of [10, 11, 12, 13]) assert.ok(allDeleted.includes(String(fsid)));
+  assert.equal(albumDeleted, true);
+  assert.equal(Object.keys(mapping).length, 0);
+  assert.equal(albumMap.m_new, undefined);
+});
+
 test('yike rejects a same-name album whose manifest belongs to another media', async () => {
   const { adapter } = makeAdapter({
     albums: [{ album_id: 'A1', title: 'same-title' }],

@@ -103,6 +103,28 @@ export async function normalizeInterruptedUploads() {
   return interrupted.length;
 }
 
+async function cleanupLocalMedia(media) {
+  const backendIds = backendIdsOf(media);
+  await deleteBlobsByPrefix(mediaPrefix('staging', media.id));
+  for (const backendId of backendIds) {
+    await clearMediaCache(backendId, media.id);
+  }
+  await dbDelete('media', media.id);
+  revokePosterUrl(media.id);
+  await log('info', 'media', `已删除媒体：${mediaDisplayName(media)}`, { mediaId: media.id });
+  emit('media:deleted', media.id);
+  emit('media:changed', null);
+}
+
+/** 仅移除本机媒体记录与缓存，不访问云端；供云端删除成功后同步清理使用。 */
+export async function removeMediaRecord(id) {
+  const media = await dbGet('media', id);
+  if (!media) return false;
+  cancelUpload(id);
+  await cleanupLocalMedia(media);
+  return true;
+}
+
 export async function deleteMedia(id) {
   const media = await dbGet('media', id);
   if (!media) return false;
@@ -119,15 +141,7 @@ export async function deleteMedia(id) {
       /* 单个后端删除失败不影响其它后端和本地清理 */
     }
   }
-  await deleteBlobsByPrefix(mediaPrefix('staging', id));
-  for (const backendId of backendIds) {
-    await clearMediaCache(backendId, id);
-  }
-  await dbDelete('media', id);
-  revokePosterUrl(id);
-  await log('info', 'media', `已删除媒体：${mediaDisplayName(media)}`, { mediaId: id });
-  emit('media:deleted', id);
-  emit('media:changed', null);
+  await cleanupLocalMedia(media);
   return true;
 }
 
