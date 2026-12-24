@@ -716,8 +716,39 @@ export class WebdavAdapter {
     return this.downloadUrl(item.rawUrl);
   }
 
-  async buildStreamSpec(media) {
-    if (!media?.manifest || media.encrypted) return null;
+  /**
+   * 惰性流式分片解析器：只解析当前需要播放的分片地址，
+   * 避免 2GB / 数百片素材在起播前逐片请求目录或签名接口。
+   */
+  async createStreamResolver(media) {
+    if (!media?.manifest) return null;
+    const meta = {
+      fileName: media.fileName,
+      directoryName: media.directoryName || '',
+      mediaId: media.id
+    };
+    const directory = await this.directoryFor(media.id, meta);
+    const headers = this.headers();
+    const baseUrl = this.baseUrl;
+    const proxyUrl = this.backend.config?.proxyUrl || '/api/webdav-proxy';
+    const segments = new Map((media.manifest.segments || []).map((segment) => [segment.index, segment]));
+    return {
+      resolveSegment: async (index) => {
+        const segment = segments.get(index);
+        if (!segment) throw new Error(`WebDAV 分片 ${index} 不存在`);
+        const key = `${this.id}::${media.id}::seg::${segment.index}`;
+        const fileName = segment.remoteName || segmentFileName(key, segment);
+        return {
+          url: `${baseUrl}/${encodeURIComponent(directory)}/${encodeURIComponent(fileName)}`,
+          headers,
+          proxyUrl
+        };
+      }
+    };
+  }
+
+  async buildStreamSpec(media, options = {}) {
+    if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);
     const headers = this.headers();
     const specs = [];
@@ -732,7 +763,17 @@ export class WebdavAdapter {
       });
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
-      specs.push({ start, end, url, headers });
+      specs.push({
+        start,
+        end,
+        url,
+        headers,
+        ...(media.encrypted ? {
+          nonce: segment.nonce,
+          tag: segment.tag,
+          sha256: segment.sha256
+        } : {})
+      });
       offset = end;
     }
     return {

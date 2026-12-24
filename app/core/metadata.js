@@ -1,4 +1,5 @@
 import { fileExtension, kindFromMime } from '../utils.js';
+import { isMpegTsBytes, generateTsPoster } from '../services/ts-mse-player.js';
 
 function withTimeout(promise, ms, message) {
   let timer;
@@ -129,6 +130,13 @@ export async function generatePoster(file, meta, maxWidth = 720) {
   }
 
   if (meta.kind === 'video') {
+    // MPEG-TS（包括扩展名为 .mp4 的 TS 内容）浏览器无法直接截帧，改用 mux.js 转封装后取帧。
+    try {
+      const head = new Uint8Array(await file.slice(0, Math.min(file.size, 376)).arrayBuffer());
+      if (isMpegTsBytes(head)) return await generateTsPoster(file, maxWidth);
+    } catch {
+      /* 嗅探失败时继续按普通视频处理 */
+    }
     const url = URL.createObjectURL(file);
     const video = document.createElement('video');
     video.preload = 'auto';

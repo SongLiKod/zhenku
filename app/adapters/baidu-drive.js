@@ -339,17 +339,36 @@ export class BaiduDriveAdapter {
     return { key, size: bytes.length };
   }
 
-  async downloadInfo(fsId) {
+  async downloadInfos(fsIds) {
+    const ids = fsIds.map(Number).filter((id) => Number.isFinite(id));
+    if (!ids.length) return [];
     const token = await this.token();
-    const data = await this.multimediaApi('filemetas', {
-      fsids: JSON.stringify([Number(fsId)]),
-      dlink: 1
-    });
-    const dlink = data?.list?.[0]?.dlink;
-    if (!dlink) throw new Error('百度网盘未返回下载地址');
-    const url = new URL(dlink);
-    if (!url.searchParams.has('access_token')) url.searchParams.set('access_token', token);
-    return url.toString();
+    const urls = new Map();
+    // filemetas 支持一次查询多个 fs_id；按 100 个一批，避免 200 片时发 200 次请求。
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      const chunk = ids.slice(offset, offset + 100);
+      const data = await this.multimediaApi('filemetas', {
+        fsids: JSON.stringify(chunk),
+        dlink: 1
+      });
+      for (const item of data?.list || []) {
+        if (!item?.dlink) continue;
+        try {
+          const url = new URL(item.dlink);
+          if (!url.searchParams.has('access_token')) url.searchParams.set('access_token', token);
+          urls.set(String(item.fs_id), url.toString());
+        } catch {
+          /* 忽略非法 dlink */
+        }
+      }
+    }
+    return fsIds.map((id) => urls.get(String(id)) || null);
+  }
+
+  async downloadInfo(fsId) {
+    const [url] = await this.downloadInfos([fsId]);
+    if (!url) throw new Error('百度网盘未返回下载地址');
+    return url;
   }
 
   async downloadUrl(url) {
@@ -563,24 +582,75 @@ export class BaiduDriveAdapter {
     return { name };
   }
 
-  async buildStreamSpec(media) {
-    if (!media?.manifest || media.encrypted) return null;
+  /** 惰性解析单个分片下载地址：目录只列一次，dlink 仅按需获取。 */
+  async createStreamResolver(media) {
+    if (!media?.manifest) return null;
+    const proxyUrl = this.proxyUrl;
+    const segments = new Map((media.manifest.segments || []).map((segment) => [segment.index, segment]));
+    const urlCache = new Map();
+    let prepared = null;
+    const prepare = async () => {
+      const { path: folderPath } = await this.resolveMediaFolder(media.id);
+      const files = await this.listDir(folderPath);
+      return new Map(files.map((entry) => [entry.server_filename, entry]));
+    };
+    return {
+      resolveSegment: async (index) => {
+        if (urlCache.has(index)) {
+          return { url: urlCache.get(index), headers: { 'User-Agent': USER_AGENT }, proxyUrl };
+        }
+        const segment = segments.get(index);
+        if (!segment) throw new Error(`百度网盘分片 ${index} 不存在`);
+        if (!prepared) {
+          prepared = prepare().catch((error) => {
+            prepared = null;
+            throw error;
+          });
+        }
+        const byName = await prepared;
+        const name = segment.remoteName
+          || baiduFileName(`${this.id}::${media.id}::seg::${segment.index}`);
+        const file = byName.get(name);
+        if (!file) throw new Error(`百度网盘分片不存在：${name}`);
+        const url = await this.downloadInfo(file.fs_id);
+        urlCache.set(index, url);
+        return { url, headers: { 'User-Agent': USER_AGENT }, proxyUrl };
+      }
+    };
+  }
+
+  async buildStreamSpec(media, options = {}) {
+    if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const { path: folderPath } = await this.resolveMediaFolder(media.id);
     const files = await this.listDir(folderPath);
     const byName = new Map(files.map((entry) => [entry.server_filename, entry]));
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);
-    const specs = [];
     let offset = 0;
-    for (const segment of segments) {
+    const planned = segments.map((segment) => {
       const name = segment.remoteName
         || baiduFileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const file = byName.get(name);
       if (!file) throw new Error(`百度网盘分片不存在：${name}`);
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
-      specs.push({ start, end, url: await this.downloadInfo(file.fs_id), headers: {} });
       offset = end;
-    }
+      return { file, segment, start, end };
+    });
+    const urls = await this.downloadInfos(planned.map((entry) => entry.file.fs_id));
+    const specs = planned.map((entry, index) => {
+      if (!urls[index]) throw new Error('百度网盘未返回分片下载地址');
+      return {
+        start: entry.start,
+        end: entry.end,
+        url: urls[index],
+        headers: {},
+        ...(media.encrypted ? {
+          nonce: entry.segment.nonce,
+          tag: entry.segment.tag,
+          sha256: entry.segment.sha256
+        } : {})
+      };
+    });
     return {
       size: offset || media.sizeBytes,
       contentType: media.mime || 'application/octet-stream',

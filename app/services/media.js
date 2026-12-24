@@ -28,6 +28,7 @@ import { validateManifest } from '../core/manifest.js';
 import { safeFileName } from '../utils.js';
 import { clearMediaCache } from './cache.js';
 import { attachDisplayName, mediaDisplayName } from './media-privacy.js';
+import { getFallbackPosterUrl, clearFallbackPosters } from './fallback-poster.js';
 
 const posterUrls = new Map();
 
@@ -140,10 +141,17 @@ export function revokePosterUrl(mediaId) {
 
 export function revokeAllPosterUrls() {
   for (const [mediaId] of posterUrls) revokePosterUrl(mediaId);
+  clearFallbackPosters();
 }
 
 export async function getPosterUrl(media) {
-  if (!media?.manifest?.poster) return null;
+  if (!media?.manifest?.poster) {
+    // 兼容旧上传的加密 TS 素材：manifest 没有封面时按需生成临时封面（不修改索引）。
+    if (media?.encrypted && media?.kind === 'video' && isUnlocked()) {
+      return getFallbackPosterUrl(media).catch(() => null);
+    }
+    return null;
+  }
   const cached = posterUrls.get(media.id);
   if (cached) return cached;
 

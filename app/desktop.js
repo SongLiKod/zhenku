@@ -77,3 +77,33 @@ export async function registerStreamUrl(spec) {
   if (!isDesktop()) throw new Error('本地 Range 流仅在桌面端或移动 App 内可用');
   return invoke('register_stream', { spec });
 }
+
+/** 注册按需解密流：只传分片大小表，播放器请求哪片再由页面提供明文。 */
+export async function registerLazyStream(spec) {
+  if (!isDesktop()) throw new Error('按需解密流仅在桌面端或移动 App 内可用');
+  return invoke('register_lazy_stream', { spec });
+}
+
+/** 长轮询等待原生流需要的下一个分片序号；超时返回 null。 */
+export async function waitLazyStreamRequest(streamId, timeoutMs = 5000) {
+  if (!isDesktop()) return null;
+  return invoke('stream_wait_request', { streamId, timeoutMs });
+}
+
+/** 页面按需解密分片后回填给原生流（base64 传输）。 */
+export async function supplyLazyStreamSegment(streamId, requestId, dataBase64) {
+  if (!isDesktop()) throw new Error('按需解密流仅在桌面端或移动 App 内可用');
+  return invoke('stream_supply_segment', { streamId, requestId, dataBase64 });
+}
+
+/** 通知原生流某个分片读取 / 解密失败，让播放器立即收到错误信息。 */
+export async function failLazyStreamSegment(streamId, requestId, error) {
+  if (!isDesktop()) return;
+  return invoke('stream_fail_segment', { streamId, requestId, error: String(error || '分片读取失败') });
+}
+
+/** 释放原生按需解密流及其中缓存的分片明文。 */
+export async function unregisterLazyStream(streamId) {
+  if (!isDesktop()) return;
+  return invoke('unregister_lazy_stream', { streamId });
+}

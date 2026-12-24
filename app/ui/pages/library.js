@@ -3,6 +3,12 @@ import { listMedia, mediaStats, revokeAllPosterUrls, getPosterUrl } from '../../
 import { getBackends } from '../../services/backends.js';
 import { securityState } from '../../services/security.js';
 import { loadCloudAppMedia, loadCloudRawPage, getCloudStreamUrl, clearCloudStreamUrl, previewCloudMedia, downloadCloudMedia, deleteCloudItem, renameCloudItem } from '../../services/cloud.js';
+import { getEncryptedStreamUrl, unregisterEncryptedStream } from '../../services/encrypted-stream.js';
+import { getNativeEncryptedStreamUrl } from '../../services/native-stream.js';
+import { createSegmentLoader } from '../../services/segment-loader.js';
+import { detectTsPlayback, createTsMsePlayer } from '../../services/ts-mse-player.js';
+import { clearFallbackPosters } from '../../services/fallback-poster.js';
+import { isDesktop } from '../../desktop.js';
 import { ensureUnlocked } from '../../ui/key-dialogs.js';
 import { attachDisplayName, resolveMediaDisplayName } from '../../services/media-privacy.js';
 import {
@@ -225,7 +231,7 @@ export async function render(root) {
 
   async function hydrateCloudPosters(items) {
     const targets = items.slice(0, 60).filter((item) => !item.raw
-      && item.manifest?.poster
+      && (item.manifest?.poster || (item.kind === 'video' && item.encrypted))
       && !(item.encrypted && !securityState().unlocked));
     let cursor = 0;
     const workers = Array.from({ length: Math.min(6, targets.length) }, async () => {
@@ -471,6 +477,31 @@ export async function render(root) {
     let mediaEl = null;
     let closed = false;
     const controller = new AbortController();
+    let encryptedStreamUrl = null;
+    let encryptedSegmentLoader = null;
+    let nativeStreamHandle = null;
+    let tsPlayerHandle = null;
+    const releaseStreaming = async () => {
+      if (encryptedStreamUrl) {
+        const url = encryptedStreamUrl;
+        encryptedStreamUrl = null;
+        await unregisterEncryptedStream(url).catch(() => {});
+      }
+      if (nativeStreamHandle) {
+        const handle = nativeStreamHandle;
+        nativeStreamHandle = null;
+        await handle.close().catch(() => {});
+      }
+      if (tsPlayerHandle) {
+        const handle = tsPlayerHandle;
+        tsPlayerHandle = null;
+        handle.destroy();
+      }
+      if (encryptedSegmentLoader) {
+        encryptedSegmentLoader.dispose();
+        encryptedSegmentLoader = null;
+      }
+    };
     const modal = openModal({
       title: displayName,
       sub: `云端 · ${formatBytes(item.sizeBytes)}${item.raw ? ' · 原始文件' : ` · ${item.segmentCount} 片`} · v${APP_VERSION}`,
@@ -497,6 +528,7 @@ export async function render(root) {
       onClose: () => {
         closed = true;
         controller.abort();
+        releaseStreaming();
         resetVideoFullscreen();
         closeImageLightbox();
         if (mediaEl) {
@@ -544,6 +576,104 @@ export async function render(root) {
     };
 
     try {
+      // 加密视频 / 音频：优先按需解密流式播放，只拉取当前播放 / seek 覆盖到的分片；
+      // 不再把 2GB / 数百片全部解密重组后才开始播放。
+      if (item.encrypted && (item.kind === 'video' || item.kind === 'audio')) {
+        const statusEl = body.querySelector('.cloud-preview-status');
+        if (statusEl) statusEl.textContent = '建立按需解密流式播放…';
+        let streamUrl = null;
+        try {
+          encryptedSegmentLoader = createSegmentLoader(item, {
+            onEvent: (event) => {
+              const currentStatus = body.querySelector('.cloud-preview-status');
+              if (!currentStatus) return;
+              if (event.phase === 'loading') {
+                currentStatus.textContent = `按需解密分片 ${event.index + 1}/${event.total}…`;
+              } else if (event.phase === 'loaded') {
+                currentStatus.textContent = `已按需解密分片 ${event.index + 1}/${event.total} · 边播边取`;
+              }
+            }
+          });
+          const tsInfo = await detectTsPlayback(encryptedSegmentLoader, item).catch(() => ({ isTs: false }));
+          if (tsInfo.isTs) {
+            if (closed) {
+              await releaseStreaming();
+              return;
+            }
+            body.innerHTML = `<video controls autoplay playsinline style="width:100%;max-height:68vh;background:#000"></video>`;
+            const mediaElement = body.querySelector('video');
+            mediaEl = mediaElement;
+            enhanceVideoFullscreen(mediaElement);
+            mediaElement.addEventListener('error', async () => {
+              if (closed || tsPlayerHandle?.destroyed) return;
+              const code = mediaElement.error?.code || '未知';
+              await releaseStreaming();
+              body.innerHTML = `<div class="empty"><div class="empty-icon">${icon('alert', 28)}</div><div class="empty-title">MPEG-TS 播放失败（错误 ${code}）</div><div class="empty-desc">当前浏览器可能不支持该视频编码（如 H.265/HEVC），或分片数据损坏；可点击“下载到本地”后用系统播放器打开。</div></div>`;
+            }, { once: true });
+            tsPlayerHandle = createTsMsePlayer({
+              video: mediaElement,
+              loader: encryptedSegmentLoader,
+              media: item,
+              probe: tsInfo.probe,
+              firstSegment: tsInfo.firstSegment,
+              onError: async (error) => {
+                if (closed) return;
+                const message = error?.message || 'MPEG-TS 转封装播放失败';
+                await releaseStreaming();
+                body.innerHTML = `<div class="empty"><div class="empty-icon">${icon('alert', 28)}</div><div class="empty-title">MPEG-TS 转封装播放失败</div><div class="empty-desc">${escapeHtml(message)}</div></div>`;
+              }
+            });
+            try {
+              await tsPlayerHandle.start();
+            } catch (error) {
+              if (closed) return;
+              await releaseStreaming();
+              body.innerHTML = `<div class="empty"><div class="empty-icon">${icon('alert', 28)}</div><div class="empty-title">MPEG-TS 转封装播放失败</div><div class="empty-desc">${escapeHtml(error?.message || error)}</div></div>`;
+            }
+            return;
+          }
+          if (isDesktop()) {
+            const handle = await getNativeEncryptedStreamUrl(encryptedSegmentLoader, item).catch(() => null);
+            if (handle?.url) {
+              nativeStreamHandle = handle;
+              streamUrl = handle.url;
+            }
+          }
+          if (!streamUrl) {
+            streamUrl = await getEncryptedStreamUrl(item, { loader: encryptedSegmentLoader }).catch(() => null);
+            if (streamUrl) encryptedStreamUrl = streamUrl;
+          }
+        } catch {
+          streamUrl = null;
+        }
+        if (closed) {
+          await releaseStreaming();
+          return;
+        }
+        if (streamUrl) {
+          if (item.kind === 'video') {
+            body.innerHTML = `<video src="${streamUrl}" controls autoplay playsinline style="width:100%;max-height:68vh;background:#000"></video>`;
+          } else {
+            body.innerHTML = `<audio src="${streamUrl}" controls autoplay style="width:100%"></audio>`;
+          }
+          const mediaElement = body.querySelector('video, audio');
+          mediaEl = mediaElement;
+          if (mediaElement?.tagName === 'VIDEO') enhanceVideoFullscreen(mediaElement);
+          mediaElement?.addEventListener('error', async () => {
+            if (closed) return;
+            const code = mediaElement.error?.code;
+            await releaseStreaming();
+            if (code === 3 || code === 4) {
+              showDecodeError();
+              return;
+            }
+            body.innerHTML = `<div class="empty"><div class="empty-icon">${icon('alert', 28)}</div><div class="empty-title">加密流式播放中断</div><div class="empty-desc">请检查存储后端连接后重试；也可以点击“下载到本地”后用系统播放器打开。</div></div>`;
+          }, { once: true });
+          return;
+        }
+        await releaseStreaming();
+      }
+
       if (!item.encrypted && item.kind !== 'file') {
         const streamUrl = await getCloudStreamUrl(item).catch(() => null);
         if (streamUrl && !closed) {
@@ -592,6 +722,7 @@ export async function render(root) {
       renderBlob(blob);
     } catch (error) {
       if (closed || controller.signal.aborted) return;
+      await releaseStreaming();
       body.innerHTML = `<div class="empty"><div class="empty-icon">${icon('alert', 28)}</div><div class="empty-title">云端预览失败</div><div class="empty-desc">${escapeHtml(error.message)}</div></div>`;
     }
   }

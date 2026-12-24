@@ -1,7 +1,7 @@
 import { buildCloudMedia, buildRawCloudMedia, isMediaFileName } from '../core/cloud-media.js';
 import { validateManifest } from '../core/manifest.js';
 import { md5Hex } from '../crypto/md5.js';
-import { ensureFileExtension, sleep } from '../utils.js';
+import { ensureFileExtension, mapLimit, sleep } from '../utils.js';
 import { decodeJson, remoteRequest } from './remote-http.js';
 
 const API_BASE = 'https://open-api.123pan.com';
@@ -547,25 +547,74 @@ export class Pan123Adapter {
     return { name };
   }
 
-  async buildStreamSpec(media) {
-    if (!media?.manifest || media.encrypted) return null;
+  /** 惰性解析单个分片签名下载地址：只对实际播放到的分片请求 download_info。 */
+  async createStreamResolver(media) {
+    if (!media?.manifest) return null;
+    const proxyUrl = this.proxyUrl;
+    const segments = new Map((media.manifest.segments || []).map((segment) => [segment.index, segment]));
+    const urlCache = new Map();
+    let prepared = null;
+    const prepare = async () => {
+      const { folder } = await this.resolveMediaFolder(media.id);
+      if (!folder) throw new Error('123 云盘媒体目录不存在');
+      const files = await this.listFolder(Number(folder.fileId));
+      return new Map(files.map((entry) => [entry.filename, entry]));
+    };
+    return {
+      resolveSegment: async (index) => {
+        if (urlCache.has(index)) {
+          return { url: urlCache.get(index), headers: {}, proxyUrl };
+        }
+        const segment = segments.get(index);
+        if (!segment) throw new Error(`123 云盘分片 ${index} 不存在`);
+        if (!prepared) {
+          prepared = prepare().catch((error) => {
+            prepared = null;
+            throw error;
+          });
+        }
+        const byName = await prepared;
+        const name = segment.remoteName
+          || pan123FileName(`${this.id}::${media.id}::seg::${segment.index}`);
+        const file = byName.get(name);
+        if (!file) throw new Error(`123 云盘分片不存在：${name}`);
+        const url = await this.downloadInfo(file.fileId);
+        urlCache.set(index, url);
+        return { url, headers: {}, proxyUrl };
+      }
+    };
+  }
+
+  async buildStreamSpec(media, options = {}) {
+    if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const { folder } = await this.resolveMediaFolder(media.id);
     if (!folder) return null;
     const files = await this.listFolder(Number(folder.fileId));
     const byName = new Map(files.map((entry) => [entry.filename, entry]));
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);
-    const specs = [];
     let offset = 0;
-    for (const segment of segments) {
+    const planned = segments.map((segment) => {
       const name = segment.remoteName
         || pan123FileName(`${this.id}::${media.id}::seg::${segment.index}`);
       const file = byName.get(name);
       if (!file) throw new Error(`123 云盘分片不存在：${name}`);
       const start = offset;
       const end = start + Number(segment.sizeBytes || 0);
-      specs.push({ start, end, url: await this.downloadInfo(file.fileId), headers: {} });
       offset = end;
-    }
+      return { file, segment, start, end };
+    });
+    // 200 片时逐片串行请求签名地址会非常慢；并发解析，但仍只登记地址，不下载分片。
+    const specs = await mapLimit(planned, 6, async (entry) => ({
+      start: entry.start,
+      end: entry.end,
+      url: await this.downloadInfo(entry.file.fileId),
+      headers: {},
+      ...(media.encrypted ? {
+        nonce: entry.segment.nonce,
+        tag: entry.segment.tag,
+        sha256: entry.segment.sha256
+      } : {})
+    }));
     return {
       size: offset || media.sizeBytes,
       contentType: media.mime || 'application/octet-stream',

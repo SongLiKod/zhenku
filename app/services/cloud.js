@@ -88,6 +88,27 @@ export async function loadCloudRawPage(backendId, cursor = '', limit = 10) {
 }
 
 /**
+ * 为加密云端媒体构造“密文分片地址”规范。
+ * 真正的解密在 Service Worker 内按 Range 进行；这里只解析地址，不下载分片。
+ */
+export async function getEncryptedStreamSpec(media) {
+  if (!media?.encrypted) return null;
+  const backendIds = [...new Set([media.backendId, ...(media.backendIds || [])])].filter(Boolean);
+  for (const backendId of backendIds) {
+    const backend = getBackend(backendId);
+    if (!backend) continue;
+    try {
+      const adapter = createAdapter(backend);
+      const spec = await adapter.buildStreamSpec(media, { allowEncrypted: true });
+      if (spec?.segments?.length) return spec;
+    } catch {
+      /* 当前后端不可用时尝试下一个 */
+    }
+  }
+  return null;
+}
+
+/**
  * 为未加密云端媒体创建虚拟 Range 流地址。
  * 播放器只请求需要的字节，服务端再按需拉取对应分片，因此可以快速起播。
  * 加密素材无法在服务端按字节范围解密，返回 null，走内存重组。

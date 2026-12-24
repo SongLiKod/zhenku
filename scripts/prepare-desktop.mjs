@@ -11,7 +11,7 @@ syncVersion();
 await rm(target, { recursive: true, force: true });
 await mkdir(target, { recursive: true });
 
-for (const entry of ['index.html', 'styles.css', 'manifest.webmanifest', 'version.json']) {
+for (const entry of ['index.html', 'styles.css', 'manifest.webmanifest', 'version.json', 'sw.js']) {
   await cp(join(root, entry), join(target, entry));
 }
 await cp(join(root, 'app'), join(target, 'app'), { recursive: true });
