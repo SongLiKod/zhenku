@@ -188,16 +188,20 @@ export class GoogleDriveAdapter {
     return folder;
   }
 
-  async resolveMediaFolder(mediaId, { create = false } = {}) {
+  async resolveMediaFolder(mediaId, { create = false, folderName = '' } = {}) {
     const root = await this.ensureRoot();
-    const name = sanitizeGoogleSegment(mediaId);
-    let folder = await this.findFolder(name, root.id);
-    if (!folder && create) folder = await this.createFolder(name, root.id);
-    return { root, folder, name };
+    const legacy = sanitizeGoogleSegment(mediaId);
+    const preferred = folderName ? sanitizeGoogleSegment(folderName) : legacy;
+    let folder = await this.findFolder(preferred, root.id);
+    if (!folder && preferred !== legacy) {
+      folder = await this.findFolder(legacy, root.id);
+    }
+    if (!folder && create) folder = await this.createFolder(preferred, root.id);
+    return { root, folder, name: folder?.name || preferred };
   }
 
-  async findFile(mediaId, fileName, { createFolder = false } = {}) {
-    const { folder } = await this.resolveMediaFolder(mediaId, { create: createFolder });
+  async findFile(mediaId, fileName, { createFolder = false, folderName = '' } = {}) {
+    const { folder } = await this.resolveMediaFolder(mediaId, { create: createFolder, folderName });
     if (!folder) return null;
     const files = await this.listChildren(folder.id);
     return files.find((entry) => entry.name === fileName && entry.mimeType !== FOLDER_MIME) || null;
@@ -226,7 +230,8 @@ export class GoogleDriveAdapter {
 
   async upload(key, blob, meta = null) {
     const { mediaId, kind } = parseGoogleDriveKey(key);
-    const { folder } = await this.resolveMediaFolder(mediaId, { create: true });
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const { folder } = await this.resolveMediaFolder(mediaId, { create: true, folderName });
     if (!folder) throw new Error('Google Drive 媒体目录创建失败');
     const name = googleDriveFileName(key, meta);
     const metadata = {
@@ -267,7 +272,8 @@ export class GoogleDriveAdapter {
 
   async download(key, meta = null) {
     const { mediaId } = parseGoogleDriveKey(key);
-    const file = await this.findFile(mediaId, googleDriveFileName(key, meta));
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const file = await this.findFile(mediaId, googleDriveFileName(key, meta), { folderName });
     if (!file) throw new Error(`Google Drive 文件不存在：${key}`);
     const response = await this.request('GET', googleDriveContentUrl(file.id));
     if (response.status !== 200 && response.status !== 206) {
@@ -280,7 +286,8 @@ export class GoogleDriveAdapter {
 
   async stat(key, meta = null) {
     const { mediaId } = parseGoogleDriveKey(key);
-    const file = await this.findFile(mediaId, googleDriveFileName(key, meta));
+    const folderName = String(meta?.remoteDirectory || meta?.directoryName || '').trim();
+    const file = await this.findFile(mediaId, googleDriveFileName(key, meta), { folderName });
     if (!file) return null;
     return {
       key,
@@ -303,7 +310,10 @@ export class GoogleDriveAdapter {
   async removePrefix(prefix, context = null) {
     const { mediaId } = parseGoogleDriveKey(prefix);
     if (!mediaId) return 0;
-    const { root, folder, name } = await this.resolveMediaFolder(mediaId);
+    const folderName = String(
+      context?.manifest?.storageDirectory || context?.remoteDirectory || context?.directoryName || ''
+    ).trim();
+    const { root, folder, name } = await this.resolveMediaFolder(mediaId, { folderName });
     if (!folder) return 0;
     const response = await this.request('DELETE', googleDriveFileUrl(folder.id));
     this.clearFolderCache(folder.id);
@@ -451,7 +461,7 @@ export class GoogleDriveAdapter {
       await this.clearRootCache();
       return { deleted: 1 };
     }
-    const removed = await this.removePrefix(`${this.id}::${item.id}::`);
+    const removed = await this.removePrefix(`${this.id}::${item.id}::`, item);
     return { deleted: removed };
   }
 
@@ -471,7 +481,8 @@ export class GoogleDriveAdapter {
       return { name };
     }
     if (!item.manifest) throw new Error('该云端媒体缺少索引，无法重命名');
-    const { folder } = await this.resolveMediaFolder(item.id);
+    const folderName = String(item.manifest.storageDirectory || item.directoryName || '').trim();
+    const { folder } = await this.resolveMediaFolder(item.id, { folderName });
     if (!folder) throw new Error('Google Drive 媒体目录不存在');
     const files = await this.listChildren(folder.id);
     const manifestEntry = files.find((entry) => entry.name === 'manifest.json');
@@ -504,7 +515,8 @@ export class GoogleDriveAdapter {
     const prepare = async () => {
       const accessToken = await this.token();
       const headers = { authorization: `Bearer ${accessToken}` };
-      const { folder } = await this.resolveMediaFolder(media.id);
+      const folderName = String(media.manifest?.storageDirectory || media.directoryName || '').trim();
+      const { folder } = await this.resolveMediaFolder(media.id, { folderName });
       if (!folder) throw new Error('Google Drive 媒体目录不存在');
       const files = await this.listChildren(folder.id);
       return { headers, byName: new Map(files.map((entry) => [entry.name, entry])) };
@@ -537,7 +549,8 @@ export class GoogleDriveAdapter {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const accessToken = await this.token();
     const headers = { authorization: `Bearer ${accessToken}` };
-    const { folder } = await this.resolveMediaFolder(media.id);
+    const folderName = String(media.manifest?.storageDirectory || media.directoryName || '').trim();
+    const { folder } = await this.resolveMediaFolder(media.id, { folderName });
     if (!folder) return null;
     const files = await this.listChildren(folder.id);
     const byName = new Map(files.map((entry) => [entry.name, entry]));

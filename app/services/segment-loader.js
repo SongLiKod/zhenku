@@ -79,6 +79,7 @@ function segmentMeta(media, segment) {
   return {
     fileName: media.fileName,
     directoryName: media.directoryName || '',
+    remoteDirectory: media.manifest?.storageDirectory || media.directoryName || '',
     mediaId: media.id,
     remoteName: segment.remoteName || null,
     manifestFsid: media.manifest?._manifestFsid || null,
@@ -87,6 +88,8 @@ function segmentMeta(media, segment) {
     expectedSize: Number(segment.sizeBytes) || null,
     sha256: segment.sha256 || null,
     encrypted: Boolean(media.encrypted),
+    remote: segment.remote || null,
+    fsid: segment.fsid || null,
     skipList: Boolean(media.manifest?.remoteAlbum?.id)
   };
 }

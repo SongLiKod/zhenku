@@ -177,8 +177,14 @@ export async function getPosterUrl(media) {
           blob = await adapter.download(posterKey(scope, media.id), {
             fileName: media.fileName,
             directoryName: media.directoryName || '',
+            remoteDirectory: media.manifest?.storageDirectory || media.directoryName || '',
             mediaId: media.id,
-            manifestFsid: media.manifest?._manifestFsid || null
+            manifestFsid: media.manifest?._manifestFsid || null,
+            remoteAlbumId: media.manifest?.remoteAlbum?.id || null,
+            remoteAlbumTitle: media.manifest?.remoteAlbum?.title || null,
+            expectedSize: Number(poster.sizeBytes) || null,
+            remote: poster.remote || null,
+            fsid: poster.remote?.fsid || poster.fsid || null
           });
         }
       } catch {

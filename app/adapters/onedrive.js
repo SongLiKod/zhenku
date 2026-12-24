@@ -90,8 +90,34 @@ export class OneDriveAdapter {
     return sanitizeOneDrivePath(this.config.rootPath || 'Zhenku') || 'Zhenku';
   }
 
-  mediaPath(mediaId) {
-    return `${this.rootPath()}/${sanitizeOneDriveSegment(mediaId, 'media')}`;
+  mediaPath(mediaId, folderName = null) {
+    const folder = sanitizeOneDriveSegment(folderName || mediaId || 'media', 'media');
+    return `${this.rootPath()}/${folder}`;
+  }
+
+  folderMetaName(mediaId, meta = null) {
+    const explicit = String(
+      meta?.remoteDirectory || meta?.storageDirectory || meta?.directoryName || ''
+    ).trim();
+    return sanitizeOneDriveSegment(explicit || mediaId || 'media', 'media');
+  }
+
+  folderCandidates(mediaId, meta = null) {
+    const preferred = this.folderMetaName(mediaId, meta);
+    const legacy = sanitizeOneDriveSegment(mediaId || 'media', 'media');
+    return preferred === legacy ? [legacy] : [preferred, legacy];
+  }
+
+  async findExistingFolderPath(mediaId, meta = null) {
+    for (const name of this.folderCandidates(mediaId, meta)) {
+      const path = this.mediaPath(mediaId, name);
+      const response = await this.request('GET', oneDriveItemUrl(path));
+      if (response.status === 200) return path;
+      if (response.status !== 404) {
+        throw new Error(`OneDrive 查询目录失败：HTTP ${response.status}`);
+      }
+    }
+    return null;
   }
 
   async token(force = false) {
@@ -281,7 +307,8 @@ export class OneDriveAdapter {
       throw new Error('OneDrive 单次简单上传上限为 250MB；请减小分片大小');
     }
     const { mediaId, kind } = parseOneDriveKey(key);
-    const folder = this.mediaPath(mediaId);
+    const folder = (await this.findExistingFolderPath(mediaId, meta))
+      || this.mediaPath(mediaId, this.folderMetaName(mediaId, meta));
     await this.ensureFolder(folder);
     const path = `${folder}/${oneDriveFileName(key, meta)}`;
     const response = await this.request('PUT', oneDriveContentUrl(path), {
@@ -298,7 +325,8 @@ export class OneDriveAdapter {
 
   async download(key, meta = null) {
     const { mediaId } = parseOneDriveKey(key);
-    const path = `${this.mediaPath(mediaId)}/${oneDriveFileName(key, meta)}`;
+    const folder = (await this.findExistingFolderPath(mediaId, meta)) || this.mediaPath(mediaId);
+    const path = `${folder}/${oneDriveFileName(key, meta)}`;
     const response = await this.request('GET', oneDriveContentUrl(path));
     if (response.status === 404) throw new Error(`OneDrive 文件不存在：${key}`);
     if (response.status !== 200 && response.status !== 206) {
@@ -311,7 +339,8 @@ export class OneDriveAdapter {
 
   async stat(key, meta = null) {
     const { mediaId } = parseOneDriveKey(key);
-    const path = `${this.mediaPath(mediaId)}/${oneDriveFileName(key, meta)}`;
+    const folder = (await this.findExistingFolderPath(mediaId, meta)) || this.mediaPath(mediaId);
+    const path = `${folder}/${oneDriveFileName(key, meta)}`;
     const response = await this.request('GET', oneDriveItemUrl(path));
     if (response.status === 404) return null;
     if (response.status !== 200) throw new Error(`OneDrive 查询失败：HTTP ${response.status}`);
@@ -336,7 +365,11 @@ export class OneDriveAdapter {
   async removePrefix(prefix, context = null) {
     const { mediaId } = parseOneDriveKey(prefix);
     if (!mediaId) return 0;
-    const response = await this.request('DELETE', oneDriveItemUrl(this.mediaPath(mediaId)));
+    const folder = (await this.findExistingFolderPath(mediaId, {
+      remoteDirectory: context?.manifest?.storageDirectory || context?.remoteDirectory || '',
+      directoryName: context?.directoryName || ''
+    })) || this.mediaPath(mediaId);
+    const response = await this.request('DELETE', oneDriveItemUrl(folder));
     await this.clearListCache();
     if ([200, 204].includes(response.status)) return 1;
     if (response.status === 404) return 0;
@@ -358,7 +391,8 @@ export class OneDriveAdapter {
 
   async getResolvedUrl(key) {
     const { mediaId } = parseOneDriveKey(key);
-    const path = `${this.mediaPath(mediaId)}/${oneDriveFileName(key)}`;
+    const folder = (await this.findExistingFolderPath(mediaId)) || this.mediaPath(mediaId);
+    const path = `${folder}/${oneDriveFileName(key)}`;
     const response = await this.request('GET', oneDriveItemUrl(path));
     if (response.status !== 200) return null;
     const item = decodeJson(response);
@@ -468,7 +502,7 @@ export class OneDriveAdapter {
       await this.clearListCache();
       return { deleted: 1 };
     }
-    const removed = await this.removePrefix(`${this.id}::${item.id}::`);
+    const removed = await this.removePrefix(`${this.id}::${item.id}::`, item);
     return { deleted: removed };
   }
 
@@ -493,9 +527,15 @@ export class OneDriveAdapter {
       source: { ...item.manifest.source, fileName: name }
     };
     const blob = new Blob([JSON.stringify(updated, null, 2)], { type: 'application/json' });
+    const meta = {
+      remoteDirectory: item.manifest.storageDirectory || '',
+      directoryName: item.directoryName || ''
+    };
+    const folder = (await this.findExistingFolderPath(item.id, meta))
+      || this.mediaPath(item.id, this.folderMetaName(item.id, meta));
     const response = await this.request(
       'PUT',
-      oneDriveContentUrl(`${this.mediaPath(item.id)}/manifest.json`),
+      oneDriveContentUrl(`${folder}/manifest.json`),
       { headers: { 'content-type': 'application/json' }, body: blob }
     );
     if (![200, 201].includes(response.status)) {
@@ -510,13 +550,25 @@ export class OneDriveAdapter {
     if (!media?.manifest) return null;
     const accessToken = await this.token();
     const headers = { authorization: `Bearer ${accessToken}` };
-    const folder = this.mediaPath(media.id);
+    const meta = {
+      remoteDirectory: media.manifest.storageDirectory || '',
+      directoryName: media.directoryName || ''
+    };
+    let folderPromise = null;
+    const getFolder = () => {
+      if (!folderPromise) {
+        folderPromise = this.findExistingFolderPath(media.id, meta)
+          .then((path) => path || this.mediaPath(media.id, this.folderMetaName(media.id, meta)));
+      }
+      return folderPromise;
+    };
     const proxyUrl = this.proxyUrl;
     const segments = new Map((media.manifest.segments || []).map((segment) => [segment.index, segment]));
     return {
       resolveSegment: async (index) => {
         const segment = segments.get(index);
         if (!segment) throw new Error(`OneDrive 分片 ${index} 不存在`);
+        const folder = await getFolder();
         const fileName = segment.remoteName
           || oneDriveFileName(`${this.id}::${media.id}::seg::${segment.index}`);
         return {
@@ -532,7 +584,12 @@ export class OneDriveAdapter {
     if (!media?.manifest || (media.encrypted && !options.allowEncrypted)) return null;
     const accessToken = await this.token();
     const headers = { authorization: `Bearer ${accessToken}` };
-    const folder = this.mediaPath(media.id);
+    const meta = {
+      remoteDirectory: media.manifest.storageDirectory || '',
+      directoryName: media.directoryName || ''
+    };
+    const folder = (await this.findExistingFolderPath(media.id, meta))
+      || this.mediaPath(media.id, this.folderMetaName(media.id, meta));
     const segments = [...media.manifest.segments].sort((a, b) => a.index - b.index);
     const specs = [];
     let offset = 0;

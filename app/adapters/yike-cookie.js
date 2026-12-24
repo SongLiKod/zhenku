@@ -472,6 +472,13 @@ export class YikeCookieAdapter {
       });
     }
     const mapping = await this.map();
+    const remoteIndexByFsid = new Map();
+    const remoteIndexByPath = new Map();
+    for (const segment of manifest.segments || []) {
+      const remote = segment.remote;
+      if (remote?.fsid) remoteIndexByFsid.set(String(remote.fsid), Number(segment.index));
+      if (remote?.path) remoteIndexByPath.set(String(remote.path), Number(segment.index));
+    }
     for (const album of candidates.slice(0, 6)) {
       const albumId = String(album.album_id ?? album.albumId);
       let files = [];
@@ -518,8 +525,13 @@ export class YikeCookieAdapter {
         const fsid = file.fsid ?? file.fs_id;
         if (!fsid) continue;
         const dlink = file.dlink || null;
+        const mappedIndex = remoteIndexByFsid.has(String(fsid))
+          ? remoteIndexByFsid.get(String(fsid))
+          : remoteIndexByPath.get(path);
         const segmentMatch = /_seg_(\d+)\.[a-z0-9]+$/i.exec(path);
-        if (segmentMatch) {
+        if (mappedIndex !== undefined && Number.isFinite(mappedIndex)) {
+          byIndex.set(mappedIndex, { fsid, path, size: file.size, md5: file.md5, dlink });
+        } else if (segmentMatch) {
           byIndex.set(Number(segmentMatch[1]), { fsid, path, size: file.size, md5: file.md5, dlink });
         } else if (/_poster\.[a-z0-9]+$/i.test(path)) {
           poster = { fsid, path, size: file.size, dlink };
@@ -588,7 +600,9 @@ export class YikeCookieAdapter {
     const { mediaId, role } = keyParts(key);
     if (!mediaId) return null;
     const expectedSize = meta?.expectedSize != null ? Number(meta.expectedSize) : null;
-    const title = safeFileName(meta?.remoteAlbumTitle || meta?.directoryName || meta?.fileName || '').slice(0, 80);
+    const title = safeFileName(
+      meta?.remoteAlbumTitle || meta?.remoteDirectory || meta?.directoryName || meta?.fileName || ''
+    ).slice(0, 80);
     const manifestFsid = meta?.manifestFsid ? Number(meta.manifestFsid) : null;
     let albums = [];
     try {
@@ -647,20 +661,43 @@ export class YikeCookieAdapter {
       if (!verified && manifestFsid) {
         verified = files.some((file) => Number(file.fsid ?? file.fs_id) === manifestFsid);
       }
+      let parsedManifest = null;
+      const manifestEntry = files.find((file) => /_manifest[^/]*\.[a-z0-9]+$/i.test(String(file.path || '')));
+      const loadManifest = async () => {
+        if (parsedManifest || !manifestEntry?.fsid) return parsedManifest;
+        try {
+          if (manifestEntry.dlink) {
+            try {
+              const response = await this.request('GET', manifestEntry.dlink);
+              if (response.status === 200) parsedManifest = JSON.parse(response.text);
+            } catch {
+              parsedManifest = null;
+            }
+          }
+          if (!parsedManifest) {
+            const blob = await this.downloadByFsid(manifestEntry.fsid);
+            parsedManifest = JSON.parse(await blob.text());
+          }
+        } catch {
+          parsedManifest = null;
+        }
+        return parsedManifest;
+      };
       if (!verified) {
         // 标题可能重复；下载相册里的索引文件，确认它确实属于当前 mediaId。
-        const manifestEntry = files.find((file) => /_manifest[^/]*\.[a-z0-9]+$/i.test(String(file.path || '')));
-        if (manifestEntry?.fsid) {
-          try {
-            const blob = await this.downloadByFsid(manifestEntry.fsid);
-            const manifest = JSON.parse(await blob.text());
-            verified = String(manifest.mediaId) === String(mediaId);
-          } catch {
-            verified = false;
-          }
-        }
+        const manifest = await loadManifest();
+        if (manifest) verified = String(manifest.mediaId) === String(mediaId);
       }
       if (!verified) continue;
+      // 新版随机分片名不含 mediaId / seg_N，只能通过索引里记录的 remote.fsid / remote.path 对应分片序号。
+      if (!parsedManifest) await loadManifest();
+      const remoteIndexByFsid = new Map();
+      const remoteIndexByPath = new Map();
+      for (const segment of parsedManifest?.segments || []) {
+        const remote = segment.remote;
+        if (remote?.fsid) remoteIndexByFsid.set(String(remote.fsid), Number(segment.index));
+        if (remote?.path) remoteIndexByPath.set(String(remote.path), Number(segment.index));
+      }
 
       for (const file of files) {
         const path = String(file.path || '');
@@ -676,14 +713,31 @@ export class YikeCookieAdapter {
           albumId,
           verified: true
         };
+        const mappedIndex = remoteIndexByFsid.has(String(fsid))
+          ? remoteIndexByFsid.get(String(fsid))
+          : remoteIndexByPath.get(path);
         const segmentMatch = /_seg_(\d+)\.[a-z0-9]+$/i.exec(path);
-        if (segmentMatch) {
+        if (mappedIndex !== undefined && Number.isFinite(mappedIndex)) {
+          mapping[`${this.id}::${mediaId}::seg::${mappedIndex}`] = entry;
+        } else if (segmentMatch) {
           mapping[`${this.id}::${mediaId}::seg::${Number(segmentMatch[1])}`] = entry;
         } else if (/_poster\.[a-z0-9]+$/i.test(path)) {
           mapping[`${this.id}::${mediaId}::poster`] = entry;
         } else if (/_manifest[^/]*\.[a-z0-9]+$/i.test(path)) {
           mapping[`${this.id}::${mediaId}::manifest`] = entry;
         }
+      }
+      for (const segment of parsedManifest?.segments || []) {
+        const key = `${this.id}::${mediaId}::seg::${segment.index}`;
+        if (mapping[key]?.fsid || !segment.remote?.fsid) continue;
+        mapping[key] = {
+          fsid: segment.remote.fsid,
+          path: segment.remote.path || null,
+          size: segment.remote.size ?? Number(segment.sizeBytes) ?? null,
+          dlink: segment.remote.dlink || null,
+          albumId,
+          verified: true
+        };
       }
       await this.saveMap();
       const resolved = mapping[key];
@@ -725,8 +779,25 @@ export class YikeCookieAdapter {
   }
 
   async findItem(key, meta = null) {
-    const mapping = await this.map();
     const expectedSize = meta?.expectedSize != null ? Number(meta.expectedSize) : null;
+    // 云端 manifest 已记录分片 fsid / path（新随机分片名或旧 _seg_N 均适用）。
+    if (meta?.remote?.fsid) {
+      return {
+        ...meta.remote,
+        size: meta.remote.size ?? expectedSize ?? null,
+        verified: true
+      };
+    }
+    if (meta?.fsid) {
+      return {
+        fsid: meta.fsid,
+        path: meta.remote?.path || null,
+        size: expectedSize,
+        dlink: meta.remote?.dlink || null,
+        verified: true
+      };
+    }
+    const mapping = await this.map();
     if (mapping[key]?.fsid) {
       if (mappingEntryMatches(key, mapping[key], expectedSize)) return mapping[key];
       // 旧版本可能把别的媒体的分片写进了当前 key，先丢弃再重新解析。
@@ -880,7 +951,8 @@ export class YikeCookieAdapter {
           size,
           mediaInfo,
           now,
-          extension
+          extension,
+          segmentRemoteName: meta?.remoteName || null
         });
       } catch (error) {
         lastError = error;
@@ -897,8 +969,13 @@ export class YikeCookieAdapter {
     throw lastError;
   }
 
-  async uploadWithExtension(key, bytes, blob, { album, md5, size, mediaInfo, now, extension }) {
-    const path = remotePath(key, extension);
+  async uploadWithExtension(key, bytes, blob, { album, md5, size, mediaInfo, now, extension, segmentRemoteName = null }) {
+    const randomBase = String(segmentRemoteName || '')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^a-z0-9_-]+/gi, '')
+      .slice(0, 64);
+    const uploadName = randomBase ? `${randomBase}.${extension}` : remoteName(key, extension);
+    const path = `/${uploadName}`;
     const precreate = await this.json(
       'POST',
       this.url('/youai/file/v1/precreate', { clienttype: 70 }),
@@ -929,14 +1006,15 @@ export class YikeCookieAdapter {
         path: info.path || path,
         size: info.size ?? size,
         md5: info.md5 || md5,
-        mtime: info.mtime
+        mtime: info.mtime,
+        albumId: album?.albumId || null,
+        verified: true
       });
       await this.appendToAlbum(album, existingFsid);
       return { key, size };
     }
     if (!precreate.uploadid) throw new Error('一刻相册 precreate 未返回 uploadid');
 
-    const uploadName = remoteName(key, extension);
     const multipart = buildMultipart(uploadName, uploadName, bytes, blob.type);
     const upload = await this.json(
       'POST',
@@ -989,13 +1067,21 @@ export class YikeCookieAdapter {
       path: info.path || path,
       size: info.size ?? size,
       md5: info.md5 || md5,
-      mtime: info.mtime
+      mtime: info.mtime,
+      albumId: album?.albumId || null,
+      verified: true
     });
     await this.appendToAlbum(album, fsid);
     return { key, size };
   }
 
   async stat(key, meta = null) {
+    // 新分片上传前：本地映射不存在时不可能已在远端，直接返回 null，
+    // 避免每个分片都去枚举相册 / 全局文件列表造成大量接口请求和限流。
+    if (meta?.role === 'segment' && meta?.remoteName) {
+      const mapping = await this.map();
+      if (!mapping[key]?.fsid) return null;
+    }
     const item = await this.findItem(key, meta);
     return item
       ? { key, size: Number(item.size) || 0, createdAt: item.mtime ? new Date(item.mtime * 1000).toISOString() : null }
@@ -1215,7 +1301,8 @@ export class YikeCookieAdapter {
         continue;
       }
       // 只对看起来是本应用相册（封面是分片/封面图）的相册读取文件列表，跳过普通用户相册。
-      if (!/_seg_\d+\.[a-z0-9]+$|_poster\.[a-z0-9]+$/i.test(coverPath)) continue;
+      const appFileCover = /_seg_\d+\.[a-z0-9]+$|_poster\.[a-z0-9]+$|(?:^|\/)[0-9a-f]{16}\.[a-z0-9]+$/i.test(coverPath);
+      if (!appFileCover) continue;
       if (!Number(album.file_cnt)) continue;
       try {
         const files = await this.listAlbumFiles(album.album_id ?? album.albumId);
@@ -1306,11 +1393,25 @@ export class YikeCookieAdapter {
         }
         for (const segment of manifest.segments || []) {
           const key = `${this.id}::${mediaId}::seg::${segment.index}`;
-          const candidates = [segment.remote, mapping[key]].filter(Boolean);
+          const expectedSize = Number(segment.sizeBytes) || null;
+          const manifestRemote = segment.remote?.fsid
+            ? { ...segment.remote, size: expectedSize || segment.remote.size || null, verified: true }
+            : null;
+          const candidates = [manifestRemote, mapping[key]].filter(Boolean);
           const valid = candidates.find((entry) =>
-            mappingEntryMatches(key, entry, Number(segment.sizeBytes) || null)
+            mappingEntryMatches(key, entry, expectedSize)
           );
           segment.fsid = valid?.fsid || null;
+          if (valid?.path && !segment.remote) {
+            segment.remote = { fsid: valid.fsid, path: valid.path };
+          }
+          if (valid?.fsid) {
+            mapping[key] = {
+              ...valid,
+              size: expectedSize || valid.size || null,
+              verified: true
+            };
+          }
         }
 
         return buildCloudMedia(manifest, {
@@ -1329,12 +1430,17 @@ export class YikeCookieAdapter {
     }
 
     const manifestPaths = new Set(manifestFiles.map((item) => item.path));
+    const knownSegmentPaths = new Set(
+      Object.values(mapping)
+        .map((entry) => String(entry?.path || ''))
+        .filter(Boolean)
+    );
     if (!appOnly) {
       let rawCount = 0;
       for (const item of allItems) {
         if (rawCount >= 300) break;
         const path = String(item.path || '');
-        if (manifestPaths.has(path)) continue;
+        if (manifestPaths.has(path) || knownSegmentPaths.has(path)) continue;
         if (/_seg_\d+\./i.test(path) || /_poster\./i.test(path) || /_manifest/i.test(path)) continue;
         if (!isMediaFileName(path)) continue;
         const fileName = path.split('/').pop() || path;
@@ -1386,6 +1492,12 @@ export class YikeCookieAdapter {
     let offset = state.o;
     let nextCursor = null;
     let hasMore = false;
+    const mapping = await this.map();
+    const knownSegmentPaths = new Set(
+      Object.values(mapping)
+        .map((entry) => String(entry?.path || ''))
+        .filter(Boolean)
+    );
 
     for (let guard = 0; guard < 8 && items.length < wanted; guard++) {
       const cacheKey = `${this.id}:${pageCursor}`;
@@ -1394,7 +1506,7 @@ export class YikeCookieAdapter {
       let nextPage;
       let more;
       if (cached && Date.now() - cached.time < RAW_PAGE_CACHE_MS) {
-        mediaFiles = cached.mediaFiles;
+        mediaFiles = cached.mediaFiles.filter((item) => !knownSegmentPaths.has(String(item.path || '')));
         nextPage = cached.nextPage;
         more = cached.more;
       } else {
@@ -1407,6 +1519,7 @@ export class YikeCookieAdapter {
           .map((item) => ({ ...item, fsid: item.fsid ?? item.fs_id }))
           .filter((item) => {
             const path = String(item.path || '');
+            if (knownSegmentPaths.has(path)) return false;
             if (/_seg_\d+\./i.test(path) || /_poster\./i.test(path) || /_manifest/i.test(path)) return false;
             return isMediaFileName(path);
           });
@@ -1486,24 +1599,41 @@ export class YikeCookieAdapter {
         const segment = segments.get(index);
         if (!segment) throw new Error(`一刻相册分片 ${index} 不存在`);
         const key = `${this.id}::${media.id}::seg::${segment.index}`;
-        const entry = await this.findItem(key, {
-          fileName: media.fileName,
-          directoryName: media.directoryName || '',
-          mediaId: media.id,
-          manifestFsid: media.manifest?._manifestFsid || null,
-          remoteAlbumId: media.manifest?.remoteAlbum?.id || null,
-          remoteAlbumTitle: media.manifest?.remoteAlbum?.title || null,
-          expectedSize: Number(segment.sizeBytes) || null,
-          sha256: segment.sha256 || null,
-          encrypted: Boolean(media.encrypted),
-          skipList: Boolean(media.manifest?.remoteAlbum?.id)
-        });
+        const expectedSize = Number(segment.sizeBytes) || null;
+        const mapping = await this.map();
+        let entry = null;
+        if (segment.remote?.fsid) {
+          entry = { ...segment.remote, size: expectedSize || segment.remote.size || null, verified: true };
+        } else if (mapping[key]?.fsid && mappingEntryMatches(key, mapping[key], expectedSize)) {
+          entry = mapping[key];
+        }
+        if (!entry) {
+          entry = await this.findItem(key, {
+            fileName: media.fileName,
+            directoryName: media.directoryName || media.manifest?.storageDirectory || '',
+            remoteDirectory: media.manifest?.storageDirectory || media.directoryName || '',
+            mediaId: media.id,
+            manifestFsid: media.manifest?._manifestFsid || null,
+            remoteAlbumId: media.manifest?.remoteAlbum?.id || null,
+            remoteAlbumTitle: media.manifest?.remoteAlbum?.title || null,
+            expectedSize,
+            sha256: segment.sha256 || null,
+            encrypted: Boolean(media.encrypted),
+            skipList: Boolean(media.manifest?.remoteAlbum?.id)
+          });
+        }
         if (!entry?.fsid) {
           const hint = this.lastResolveError ? `（${this.lastResolveError}）` : '';
           throw new Error(`云端分片 ${segment.index} 不存在${hint}`);
         }
         const url = entry.dlink || await this.dlinkByFsid(entry.fsid);
         urlCache.set(index, url);
+        mapping[key] = {
+          ...entry,
+          fsid: entry.fsid,
+          size: expectedSize || entry.size || null,
+          verified: true
+        };
         await this.saveMap();
         return { url, headers, proxyUrl };
       }
@@ -1533,11 +1663,17 @@ export class YikeCookieAdapter {
       const key = `${this.id}::${media.id}::seg::${segment.index}`;
       const expectedSize = Number(segment.sizeBytes) || null;
       const pick = () => {
+        const manifestRemote = segment.remote?.fsid
+          ? { ...segment.remote, size: expectedSize || segment.remote.size || null, verified: true }
+          : null;
+        const fsidCandidate = segment.fsid
+          ? { fsid: segment.fsid, size: expectedSize, verified: true }
+          : null;
         const candidates = [
           mapping[key],
-          segment.remote,
-          segment.fsid ? { fsid: segment.fsid, size: expectedSize } : null
-        ];
+          manifestRemote,
+          fsidCandidate
+        ].filter(Boolean);
         return candidates.find((entry) => mappingEntryMatches(key, entry, expectedSize)) || null;
       };
       // 云端列表阶段已经把真实 fsid 写回 manifest；但旧版本可能写入了别的媒体，必须先校验。
@@ -1566,7 +1702,8 @@ export class YikeCookieAdapter {
         try {
           entry = await this.findItem(key, {
             fileName: media.fileName,
-            directoryName: media.directoryName || '',
+            directoryName: media.directoryName || media.manifest?.storageDirectory || '',
+            remoteDirectory: media.manifest?.storageDirectory || media.directoryName || '',
             mediaId: media.id,
             manifestFsid: media.manifest?._manifestFsid || null,
             remoteAlbumId: media.manifest?.remoteAlbum?.id || null,
@@ -1666,8 +1803,8 @@ export class YikeCookieAdapter {
     }
   }
 
-  async remove(key) {
-    const item = await this.findItem(key);
+  async remove(key, meta = null) {
+    const item = await this.findItem(key, meta);
     if (!item?.fsid) return;
     await this.deleteFsids([item.fsid]);
     const mapping = await this.map();
@@ -1679,6 +1816,18 @@ export class YikeCookieAdapter {
     const mediaId = String(prefix).split('::')[1] || '';
     const mapping = await this.map();
     const keys = Object.keys(mapping).filter((key) => key.startsWith(prefix));
+    // 新上传的随机分片名不含 mediaId，直接使用索引里记录的分片 / 封面 / manifest fsid。
+    const manifestFsids = [];
+    const contextManifest = context?.manifest || null;
+    if (contextManifest) {
+      if (contextManifest._manifestFsid) manifestFsids.push(contextManifest._manifestFsid);
+      if (contextManifest.poster?.remote?.fsid) manifestFsids.push(contextManifest.poster.remote.fsid);
+      else if (contextManifest.poster?.fsid) manifestFsids.push(contextManifest.poster.fsid);
+      for (const segment of contextManifest.segments || []) {
+        if (segment.remote?.fsid) manifestFsids.push(segment.remote.fsid);
+        else if (segment.fsid) manifestFsids.push(segment.fsid);
+      }
+    }
     // 优先使用当前云端列表里的 fsid；mapping 可能残留之前上传/重命名的旧 fsid，
     // 而批量删除接口只要遇到一个失效 fsid 就会整体返回 errno=99。
     let fsids = [];
@@ -1697,6 +1846,7 @@ export class YikeCookieAdapter {
     if (!fsids.length) {
       fsids = keys.map((key) => mapping[key].fsid).filter(Boolean);
     }
+    fsids.push(...manifestFsids);
     fsids = [...new Set(fsids.map((value) => String(value)).filter((value) => /^\d+$/.test(value)))];
     if (fsids.length) {
       await this.deleteFsids(fsids);
@@ -1707,15 +1857,26 @@ export class YikeCookieAdapter {
     }
     const albumMap = await this.albumMap();
     let album = albumMap[mediaId];
-    // 云端库重新添加后端后 albumMap 可能是空的，按名称找回相册再删除。
+    // 云端库重新添加后端后 albumMap 可能是空的，按索引记录的相册 ID / 名称找回相册再删除。
     if (!album?.albumId && context) {
-      const title = safeFileName(context.directoryName || context.fileName || '').slice(0, 80);
-      if (title) {
+      const title = safeFileName(
+        contextManifest?.remoteAlbum?.title
+        || contextManifest?.storageDirectory
+        || context.remoteDirectory
+        || context.directoryName
+        || context.fileName
+        || ''
+      ).slice(0, 80);
+      const knownAlbumId = contextManifest?.remoteAlbum?.id || context.remoteAlbumId || null;
+      if (title || knownAlbumId) {
         try {
           const albums = await this.listAlbums();
           const found =
-            albums.find((entry) => String(entry.title || '') === title) ||
-            albums.find((entry) => String(entry.title || '').includes(title));
+            (knownAlbumId
+              ? albums.find((entry) => String(entry.album_id ?? entry.albumId) === String(knownAlbumId))
+              : null) ||
+            (title ? albums.find((entry) => String(entry.title || '') === title) : null) ||
+            (title ? albums.find((entry) => String(entry.title || '').includes(title)) : null);
           if (found) {
             album = {
               albumId: found.album_id ?? found.albumId,
@@ -1757,6 +1918,8 @@ export class YikeCookieAdapter {
     const context = {
       fileName: item.fileName,
       directoryName: item.directoryName || '',
+      remoteDirectory: item.manifest?.storageDirectory || item.directoryName || '',
+      manifest: item.manifest || null,
       mediaId: item.id
     };
     const removed = await this.removePrefix(`${this.id}::${item.id}::`, context);
@@ -1836,8 +1999,8 @@ export class YikeCookieAdapter {
       .map(([key, info]) => ({ key, size: info.size, createdAt: info.mtime }));
   }
 
-  async getResolvedUrl(key) {
-    const item = await this.findItem(key);
+  async getResolvedUrl(key, meta = null) {
+    const item = await this.findItem(key, meta);
     if (!item?.fsid) return null;
     const data = await this.json('GET', this.url('/youai/file/v2/download', {
       clienttype: 70,

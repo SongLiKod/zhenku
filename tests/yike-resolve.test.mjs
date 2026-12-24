@@ -94,6 +94,56 @@ test('yike resolves through the manifest fsid when the album title differs', asy
   assert.equal(entry.fsid, 8);
 });
 
+test('yike resolves random segment names through manifest remote mapping in the album', async () => {
+  const { adapter, mapping } = makeAdapter({
+    albumMap: { m_new: { albumId: 'A1' } },
+    albums: [{ album_id: 'A1', title: 'qzsn_0123456789abcdef' }],
+    files: {
+      A1: [
+        { fsid: 1, path: '/yike_m_new_manifest.mp4', size: 5 },
+        { fsid: 2, path: '/0123456789abcdef.mp4', size: 10 },
+        { fsid: 3, path: '/fedcba9876543210.mp4', size: 20 }
+      ]
+    },
+    manifests: {
+      1: {
+        mediaId: 'm_new',
+        segments: [
+          { index: 0, remote: { fsid: 2, path: '/0123456789abcdef.mp4' } },
+          { index: 1, remote: { fsid: 3, path: '/fedcba9876543210.mp4' } }
+        ]
+      }
+    }
+  });
+  const entry = await adapter.resolveKeyFromAlbum('yike_test::m_new::seg::1', { expectedSize: 20 });
+  assert.equal(entry.fsid, 3);
+  assert.equal(mapping['yike_test::m_new::seg::0'].path, '/0123456789abcdef.mp4');
+  assert.equal(mapping['yike_test::m_new::seg::0'].verified, true);
+});
+
+test('yike album fallback accepts remoteDirectory alias as the album title', async () => {
+  const { adapter } = makeAdapter({
+    albums: [{ album_id: 'A1', title: 'qzsn_0123456789abcdef' }],
+    files: {
+      A1: [
+        { fsid: 1, path: '/yike_m_new_manifest.mp4', size: 5 },
+        { fsid: 2, path: '/0123456789abcdef.mp4', size: 10 }
+      ]
+    },
+    manifests: {
+      1: {
+        mediaId: 'm_new',
+        segments: [{ index: 0, remote: { fsid: 2, path: '/0123456789abcdef.mp4' } }]
+      }
+    }
+  });
+  const entry = await adapter.resolveKeyFromAlbum('yike_test::m_new::seg::0', {
+    remoteDirectory: 'qzsn_0123456789abcdef',
+    expectedSize: 10
+  });
+  assert.equal(entry.fsid, 2);
+});
+
 test('yike rejects album segments whose size does not match the manifest', async () => {
   const { adapter } = makeAdapter({
     albumMap: { m_1: { albumId: 'A1' } },
